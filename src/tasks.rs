@@ -348,9 +348,16 @@ impl Tasks {
         }))
     }
 
-    /// An empty reminder task in todo/, named by `title`. Prints its project and filename.
+    /// A task in todo/, named by `title`. Prints its project and filename.
     /// `make` creates the project when it has none yet.
-    pub fn create(&self, project: &str, make: bool, letter: &str, title: &str) -> Change {
+    pub fn create(
+        &self,
+        project: &str,
+        make: bool,
+        letter: &str,
+        title: &str,
+        body: &str,
+    ) -> Change {
         let letter = letter.to_uppercase();
         if !is_letter(&letter) {
             return Err("error: priority must be a single letter A-Z".into());
@@ -368,13 +375,17 @@ impl Tasks {
             self.project_dir(project)?
         };
         let project = project.to_string();
+        let body = match body.trim() {
+            "" => String::new(),
+            body => format!("{body}\n"),
+        };
         Ok(Box::new(move || {
             for s in Status::ALL {
                 fs::create_dir_all(dir.join(s.dir())).map_err(io_error)?;
             }
             // Read after the pull and after any change ahead in the batch.
             let file = format!("{letter}{}-{slug}.md", next_id(&dir));
-            fs::write(dir.join(Todo.dir()).join(&file), "").map_err(io_error)?;
+            fs::write(dir.join(Todo.dir()).join(&file), &body).map_err(io_error)?;
             Ok(Applied::commit(format!("Add: {slug}"), move || {
                 format!("--- Created: {project}/{file} ---\n")
             }))
@@ -594,14 +605,34 @@ mod tests {
     }
 
     #[test]
+    fn create_writes_the_trimmed_body_or_an_empty_file() {
+        let r = TasksRepo::new(&["proj"]);
+        let t = Tasks::new(r.root());
+        let batch = vec![
+            t.create("proj", false, "N", "one", "  Check its reading.  \n"),
+            t.create("proj", false, "N", "two", "  \t"),
+        ];
+        let (results, _) = publish(&t, batch);
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(
+            fs::read_to_string(r.root().join("proj/todo/N001-one.md")).unwrap(),
+            "Check its reading.\n"
+        );
+        assert_eq!(
+            fs::read_to_string(r.root().join("proj/todo/N002-two.md")).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
     fn a_batch_commits_each_change_and_pushes_once() {
         let r = TasksRepo::new(&["proj"]);
         r.seed("proj", "todo", "N001-x.md", "");
         r.count_pushes();
         let t = Tasks::new(r.root());
         let batch = vec![
-            t.create("proj", false, "N", "one"),
-            t.create("proj", false, "H", "two"),
+            t.create("proj", false, "N", "one", ""),
+            t.create("proj", false, "H", "two", ""),
         ];
         let (results, seen) = publish(&t, batch);
         assert_eq!(
@@ -622,7 +653,7 @@ mod tests {
     fn a_batch_of_one_counts_five_git_commands() {
         let r = TasksRepo::new(&["proj"]);
         let t = Tasks::new(r.root());
-        let (results, seen) = publish(&t, vec![t.create("proj", false, "N", "one")]);
+        let (results, seen) = publish(&t, vec![t.create("proj", false, "N", "one", "")]);
         assert_eq!(
             results,
             vec![Ok("--- Created: proj/N001-one.md ---\n".into())]
@@ -636,11 +667,11 @@ mod tests {
         r.count_pushes();
         let t = Tasks::new(r.root());
         let batch = vec![
-            t.create("proj", false, "N", "one"),
+            t.create("proj", false, "N", "one", ""),
             t.move_task("proj", "N404-gone", "done"),
             t.commit("Edit: nothing"),
             t.reprioritize("proj", "1", "7"),
-            t.create("proj", false, "N", "two"),
+            t.create("proj", false, "N", "two", ""),
         ];
         let (mut results, seen) = publish(&t, batch);
         let nothing = results[2].clone().unwrap_err();
@@ -682,10 +713,10 @@ mod tests {
         r.refuse_pushes();
         let t = Tasks::new(r.root());
         let batch = vec![
-            t.create("proj", false, "N", "one"),
+            t.create("proj", false, "N", "one", ""),
             t.reprioritize("proj", "1", "N"),
-            t.create("proj", false, "N", "!!"),
-            t.create("proj", false, "N", "two"),
+            t.create("proj", false, "N", "!!", ""),
+            t.create("proj", false, "N", "two", ""),
         ];
         let (results, seen) = publish(&t, batch);
         let refused = results[0].clone().unwrap_err();
@@ -720,7 +751,7 @@ mod tests {
             &["remote", "set-url", "origin", &gone.to_string_lossy()],
         );
         let t = Tasks::new(r.root());
-        let (results, seen) = publish(&t, vec![t.create("proj", false, "N", "one")]);
+        let (results, seen) = publish(&t, vec![t.create("proj", false, "N", "one", "")]);
         assert!(results[0].is_err(), "{results:?}");
         assert_eq!(r.subjects(1), ["Add: one"]);
         // The failed first pull counts; the push after the failed final pull
@@ -734,7 +765,7 @@ mod tests {
         let head = r.subjects(1);
         let t = Tasks::new(r.root());
         let batch = vec![
-            t.create("proj", false, "1", "one"),
+            t.create("proj", false, "1", "one", ""),
             t.move_task("proj", "N001-x", "active"),
             t.claim("nope", "N001-x"),
         ];

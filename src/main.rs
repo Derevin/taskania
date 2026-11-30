@@ -417,6 +417,7 @@ mod tests {
                 project: "proj".into(),
                 letter: 'N',
                 title: title.into(),
+                body: String::new(),
             };
             job_tx
                 .send(Job {

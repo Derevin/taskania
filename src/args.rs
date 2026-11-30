@@ -28,7 +28,8 @@ Usage: taskania --watch [--with NAME]
 --with draws a second project's list right-aligned beside it.
 Below the open queue come done then canceled since a marker 7 days back.
 Keys: up/down move the row cursor, left/right hop to that column, esc hides it.
-On a row: enter edits, m moves, p sets the priority, r renames. n creates a task.
+On a row: enter edits, m moves, p sets the priority, r renames.
+n creates a task with a priority letter, title and optional description.
 v opens the view menu: left/right move the done-since marker, enter applies it,
 d s toggle row dates and the stale section, esc closes. q or ctrl-c quits.";
 

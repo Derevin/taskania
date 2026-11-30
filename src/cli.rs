@@ -21,7 +21,7 @@ pub fn run(ctx: &Ctx, project: Option<String>, verb: Verb) -> Result<String, Str
         Verb::Reprioritize { task, letter } => tasks.reprioritize(&project()?, &task, &letter),
         Verb::Rename { task, title } => tasks.rename(&project()?, &task, &title),
         // A project named by hand must exist: a typo must not start a new one.
-        Verb::Create { letter, title } => tasks.create(&project()?, !explicit, &letter, &title),
+        Verb::Create { letter, title } => tasks.create(&project()?, !explicit, &letter, &title, ""),
         Verb::Commit(message) => tasks.commit(&message),
     };
     tasks.publish_one(change)

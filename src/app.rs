@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
+use ratatui::buffer::CellWidth;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::clock::Date;
@@ -74,11 +75,152 @@ pub enum Mode {
 
 pub struct Form {
     pub col: usize,
-    pub target: Option<Task>,
-    pub letter: char,
+    pub kind: FormKind,
     pub title: Vec<char>,
     pub pos: usize,
-    pub in_prio: bool,
+    pub focus: FormFocus,
+}
+
+pub enum FormKind {
+    Create {
+        letter: char,
+        description: Description,
+    },
+    Rename(Task),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormFocus {
+    Prio,
+    Title,
+    Description,
+}
+
+pub struct Description {
+    pub text: Vec<char>,
+    pos: usize,
+    /// Inner width reported by the last draw, at least one cell.
+    pub width: usize,
+    pub scroll: usize,
+}
+
+impl Description {
+    fn new() -> Self {
+        Self {
+            text: vec![],
+            pos: 0,
+            width: 78,
+            scroll: 0,
+        }
+    }
+
+    /// Row start offsets, then the cursor's row and cell within it.
+    pub fn layout(&self) -> (Vec<usize>, usize, usize) {
+        let mut rows = vec![0];
+        let mut column = 0;
+        for (i, &c) in self.text.iter().enumerate() {
+            let width = char_width(c);
+            if column > 0 && column + width > self.width {
+                rows.push(i);
+                column = 0;
+            }
+            column += width;
+            // A full row ends at the next row's first cursor position.
+            if column >= self.width {
+                rows.push(i + 1);
+                column = 0;
+            }
+        }
+        let row = rows.partition_point(|&start| start <= self.pos) - 1;
+        let column = self.text[rows[row]..self.pos]
+            .iter()
+            .copied()
+            .map(char_width)
+            .sum();
+        (rows, row, column)
+    }
+
+    fn move_to_row(&mut self, rows: &[usize], row: usize, column: usize) {
+        let next = rows.get(row + 1).copied();
+        let mut cell = 0;
+        for i in rows[row]..next.unwrap_or(self.text.len()) {
+            cell += char_width(self.text[i]);
+            if cell > column {
+                self.pos = i;
+                return;
+            }
+        }
+        self.pos = next.map_or(self.text.len(), |end| end - 1);
+    }
+}
+
+pub fn char_width(c: char) -> usize {
+    let mut bytes = [0; 4];
+    c.encode_utf8(&mut bytes).cell_width() as usize
+}
+
+fn edit_text(text: &mut Vec<char>, pos: &mut usize, code: KeyCode) {
+    match code {
+        KeyCode::Char(c) => {
+            text.insert(*pos, c);
+            *pos += 1;
+        }
+        KeyCode::Backspace if *pos > 0 => {
+            *pos -= 1;
+            text.remove(*pos);
+        }
+        KeyCode::Delete if *pos < text.len() => {
+            text.remove(*pos);
+        }
+        KeyCode::Home => *pos = 0,
+        KeyCode::End => *pos = text.len(),
+        KeyCode::Left if *pos > 0 => *pos -= 1,
+        KeyCode::Right if *pos < text.len() => *pos += 1,
+        _ => {}
+    }
+}
+
+impl Form {
+    fn edit(&mut self, code: KeyCode) {
+        match (&mut self.kind, self.focus, code) {
+            (FormKind::Create { .. }, FormFocus::Prio | FormFocus::Title, KeyCode::Down) => {
+                self.focus = FormFocus::Description;
+            }
+            (FormKind::Create { letter, .. }, FormFocus::Prio, KeyCode::Char(c))
+                if c.is_ascii_alphabetic() =>
+            {
+                *letter = c.to_ascii_uppercase();
+            }
+            (FormKind::Create { .. }, FormFocus::Prio, KeyCode::Right) => {
+                self.focus = FormFocus::Title;
+                self.pos = 0;
+            }
+            (FormKind::Create { .. }, FormFocus::Title, KeyCode::Left) if self.pos == 0 => {
+                self.focus = FormFocus::Prio;
+            }
+            (
+                FormKind::Create { description, .. },
+                FormFocus::Description,
+                KeyCode::Up | KeyCode::Down,
+            ) => {
+                let (rows, row, column) = description.layout();
+                match code {
+                    KeyCode::Up if row == 0 => self.focus = FormFocus::Title,
+                    KeyCode::Up => description.move_to_row(&rows, row - 1, column),
+                    KeyCode::Down if row + 1 < rows.len() => {
+                        description.move_to_row(&rows, row + 1, column);
+                    }
+                    _ => {}
+                }
+            }
+            (_, FormFocus::Description, KeyCode::Char(c)) if c.is_control() => {}
+            (FormKind::Create { description, .. }, FormFocus::Description, _) => {
+                edit_text(&mut description.text, &mut description.pos, code);
+            }
+            (_, FormFocus::Title, _) => edit_text(&mut self.title, &mut self.pos, code),
+            _ => {}
+        }
+    }
 }
 
 pub struct Message {
@@ -237,7 +379,8 @@ impl App {
             Mode::Move(task)
             | Mode::Prio(task)
             | Mode::Form(Form {
-                target: Some(task), ..
+                kind: FormKind::Rename(task),
+                ..
             }) => Some(task.key()),
             _ => None,
         };
@@ -472,11 +615,13 @@ impl App {
         let col = self.cursor.as_ref().map_or(0, |c| c.col);
         self.mode = Mode::Form(Form {
             col,
-            target: None,
-            letter: 'N',
+            kind: FormKind::Create {
+                letter: 'N',
+                description: Description::new(),
+            },
             title: vec![],
             pos: 0,
-            in_prio: false,
+            focus: FormFocus::Title,
         });
         vec![]
     }
@@ -497,11 +642,10 @@ impl App {
         let title: Vec<char> = task.slug.chars().collect();
         self.mode = Mode::Form(Form {
             col,
-            target: Some(task.clone()),
-            letter: task.letter,
+            kind: FormKind::Rename(task.clone()),
             pos: title.len(),
             title,
-            in_prio: false,
+            focus: FormFocus::Title,
         });
         vec![]
     }
@@ -591,72 +735,61 @@ impl App {
             KeyCode::Esc => self.mode = Mode::Normal,
             KeyCode::Enter => {
                 let title: String = f.title.iter().collect::<String>().trim().to_string();
-                if title.is_empty() {
+                if slugify(&title).is_empty() {
                     return vec![];
                 }
-                let (col, letter) = (f.col, f.letter);
-                let target = f.target.take();
-                self.mode = Mode::Normal;
+                let Mode::Form(f) = std::mem::replace(&mut self.mode, Mode::Normal) else {
+                    unreachable!();
+                };
+                let col = f.col;
                 let project = self.columns[col].project.clone();
-                let job = if let Some(task) = target {
-                    let new_slug = slugify(&title);
-                    if task.slug == new_slug {
-                        self.info(format!("{} already has slug {new_slug}", task.name()), now);
-                        return vec![];
+                let job = match f.kind {
+                    FormKind::Rename(task) => {
+                        let new_slug = slugify(&title);
+                        if task.slug == new_slug {
+                            self.info(format!("{} already has slug {new_slug}", task.name()), now);
+                            return vec![];
+                        }
+                        let done = format!("renamed {} → {new_slug}", task.slug);
+                        Job {
+                            call: Call::Rename {
+                                project,
+                                file: task.filename(),
+                                title,
+                            },
+                            col,
+                            key: Some(task.key()),
+                            done,
+                        }
                     }
-                    let done = format!("renamed {} → {new_slug}", task.slug);
-                    Job {
-                        call: Call::Rename {
-                            project,
-                            file: task.filename(),
-                            title,
-                        },
-                        col,
-                        key: Some(task.key()),
-                        done,
-                    }
-                } else {
-                    Job {
+                    FormKind::Create {
+                        letter,
+                        description,
+                    } => Job {
                         call: Call::Create {
                             project,
                             letter,
                             title,
+                            body: description
+                                .text
+                                .into_iter()
+                                .collect::<String>()
+                                .trim()
+                                .to_string(),
                         },
                         col,
                         key: None,
                         done: String::new(),
-                    }
+                    },
                 };
                 return self.queue(job);
             }
-            KeyCode::Tab | KeyCode::BackTab if f.target.is_none() && columns > 1 => {
+            KeyCode::Tab | KeyCode::BackTab
+                if matches!(f.kind, FormKind::Create { .. }) && columns > 1 =>
+            {
                 f.col = 1 - f.col;
             }
-            KeyCode::Char(c) if f.in_prio && c.is_ascii_alphabetic() => {
-                f.letter = c.to_ascii_uppercase();
-            }
-            KeyCode::Right if f.in_prio => {
-                f.in_prio = false;
-                f.pos = 0;
-            }
-            _ if f.in_prio => {}
-            KeyCode::Char(c) => {
-                f.title.insert(f.pos, c);
-                f.pos += 1;
-            }
-            KeyCode::Backspace if f.pos > 0 => {
-                f.pos -= 1;
-                f.title.remove(f.pos);
-            }
-            KeyCode::Delete if f.pos < f.title.len() => {
-                f.title.remove(f.pos);
-            }
-            KeyCode::Home => f.pos = 0,
-            KeyCode::End => f.pos = f.title.len(),
-            KeyCode::Left if f.pos == 0 && f.target.is_none() => f.in_prio = true,
-            KeyCode::Left if f.pos > 0 => f.pos -= 1,
-            KeyCode::Right if f.pos < f.title.len() => f.pos += 1,
-            _ => {}
+            _ => f.edit(code),
         }
         vec![]
     }
@@ -1461,6 +1594,8 @@ mod tests {
         key(&mut a, KeyCode::Tab);
         key(&mut a, KeyCode::BackTab);
         key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Up);
         chars(&mut a, "New ");
 
         assert_eq!(
@@ -1600,7 +1735,7 @@ mod tests {
         let Mode::Form(f) = &a.mode else {
             panic!("no form")
         };
-        assert_eq!((f.col, f.letter, f.in_prio), (0, 'N', false));
+        assert_eq!((f.col, f.focus), (0, FormFocus::Title));
         chars(&mut a, "fix the sensor");
         let calls = jobs(key(&mut a, KeyCode::Enter));
         assert_eq!(
@@ -1608,7 +1743,8 @@ mod tests {
             vec![Call::Create {
                 project: "proj".into(),
                 letter: 'N',
-                title: "fix the sensor".into()
+                title: "fix the sensor".into(),
+                body: String::new(),
             }]
         );
 
@@ -1621,7 +1757,8 @@ mod tests {
             vec![Call::Create {
                 project: "widget".into(),
                 letter: 'N',
-                title: "x".into()
+                title: "x".into(),
+                body: String::new(),
             }]
         );
     }
@@ -1646,8 +1783,8 @@ mod tests {
         key(&mut a, KeyCode::Tab); // to widget
         let Mode::Form(f) = &a.mode else { panic!() };
         assert_eq!(
-            (f.title.iter().collect::<String>(), f.letter, f.pos, f.col),
-            ("a bee".into(), 'X', 2, 1)
+            (f.title.iter().collect::<String>(), f.pos, f.col),
+            ("a bee".into(), 2, 1)
         );
         let calls = jobs(key(&mut a, KeyCode::Enter));
         assert_eq!(
@@ -1655,7 +1792,8 @@ mod tests {
             vec![Call::Create {
                 project: "widget".into(),
                 letter: 'X',
-                title: "a bee".into()
+                title: "a bee".into(),
+                body: String::new(),
             }]
         );
     }
@@ -1672,6 +1810,74 @@ mod tests {
         assert_eq!(f.col, 0);
         key(&mut a, KeyCode::Esc);
         assert!(matches!(a.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn a_description_does_not_supply_a_title() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        key(&mut a, KeyCode::Down);
+        chars(&mut a, "some text");
+        assert_eq!(key(&mut a, KeyCode::Enter), vec![]);
+        assert!(matches!(a.mode, Mode::Form(_)));
+        key(&mut a, KeyCode::Esc);
+        assert!(matches!(a.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn a_title_with_no_slug_keeps_the_form_and_its_description() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        chars(&mut a, "!!!");
+        key(&mut a, KeyCode::Down);
+        chars(&mut a, "keep me");
+        assert_eq!(key(&mut a, KeyCode::Enter), vec![]);
+        let Mode::Form(f) = &a.mode else {
+            panic!("the form closed")
+        };
+        let FormKind::Create { description, .. } = &f.kind else {
+            panic!("not a create form")
+        };
+        assert_eq!(description.text.iter().collect::<String>(), "keep me");
+    }
+
+    #[test]
+    fn the_form_keeps_both_text_cursors_and_submits_the_trimmed_description() {
+        let (mut a, _tmp) = app(true);
+        key(&mut a, KeyCode::Char('n'));
+        key(&mut a, KeyCode::Left);
+        chars(&mut a, "h");
+        key(&mut a, KeyCode::Up);
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Left);
+        chars(&mut a, "  mark two  ");
+        key(&mut a, KeyCode::Home);
+        key(&mut a, KeyCode::Right);
+        key(&mut a, KeyCode::Right);
+        key(&mut a, KeyCode::Delete);
+        chars(&mut a, "p");
+        key(&mut a, KeyCode::End);
+        key(&mut a, KeyCode::Backspace);
+        key(&mut a, KeyCode::Left);
+
+        key(&mut a, KeyCode::Up);
+        chars(&mut a, "ab");
+        key(&mut a, KeyCode::Left);
+        key(&mut a, KeyCode::Down);
+        chars(&mut a, "!");
+        key(&mut a, KeyCode::Up);
+        chars(&mut a, "x");
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Tab);
+        assert_eq!(
+            jobs(key(&mut a, KeyCode::Enter)),
+            vec![Call::Create {
+                project: "widget".into(),
+                letter: 'H',
+                title: "axb".into(),
+                body: "park two!".into(),
+            }]
+        );
     }
 
     #[test]

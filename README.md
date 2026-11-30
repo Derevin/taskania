@@ -56,7 +56,7 @@ Shows the current directory's project; `--with` adds a second project's list, ri
 | `m` | move: `t` todo, `p` planned, `s` stale, `d` done, `c` canceled |
 | `p` | set the priority letter, A to Z |
 | `r` | rename an open task by editing its filename slug |
-| `n` | create a task: a priority letter and a title |
+| `n` | create a task with a priority letter, a title and an optional description for its body |
 | `v` | view menu: `←` `→` move the done window's start a day, `Enter` applies it; `d` `s` toggle row dates, the stale section; `Esc` closes |
 | `q` `Ctrl-C` | quit |
 

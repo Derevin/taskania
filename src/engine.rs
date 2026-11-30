@@ -21,6 +21,7 @@ pub enum Call {
         project: String,
         letter: char,
         title: String,
+        body: String,
     },
     Reprioritize {
         project: String,
@@ -75,7 +76,8 @@ impl Engine {
                     project,
                     letter,
                     title,
-                } => t.create(project, false, &letter.to_string(), title),
+                    body,
+                } => t.create(project, false, &letter.to_string(), title, body),
                 Call::Reprioritize {
                     project,
                     file,
@@ -150,6 +152,7 @@ mod tests {
                 project: "widget".into(),
                 letter: 'U',
                 title: "fix the sensor".into(),
+                body: "Check its reading".into(),
             },
         ];
         assert_eq!(
@@ -163,7 +166,10 @@ mod tests {
         );
         assert!(r.at("proj", "done", "N001-x.md"));
         assert!(r.at("widget", "todo", "H002-new-y.md"));
-        assert!(r.at("widget", "todo", "U003-fix-the-sensor.md"));
+        assert_eq!(
+            fs::read_to_string(r.root().join("widget/todo/U003-fix-the-sensor.md")).unwrap(),
+            "Check its reading\n"
+        );
 
         fs::write(r.root().join("proj/done/N001-x.md"), "# X, edited\n").unwrap();
         let commit = Call::Commit {

@@ -2,15 +2,15 @@
 //! the body cut to `rows-1` lines and `  +N (+M) more` (open tasks cut, then
 //! done and canceled), a second column as wide as its longest line (at most
 //! half the pane) flush with the right edge. On top of it: the cursor, the bar,
-//! the move, priority and view prompts, and the task form.
+//! the move, priority and view prompts, and the create and rename forms.
 
-use ratatui::buffer::{Buffer, CellWidth};
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Widget};
 
-use crate::app::{App, Form, MOVES, Mode};
+use crate::app::{App, Description, Form, FormFocus, FormKind, MOVES, Mode, char_width};
 use crate::listing::{Row, Task};
 
 const GUTTER: usize = 2;
@@ -22,8 +22,15 @@ const CURSOR_HINTS: [&str; 2] = [
 
 /// Draw the pane. Returns where the text cursor belongs, if it shows at all.
 pub fn render(area: Rect, buf: &mut Buffer, app: &mut App) -> Option<Position> {
-    let form = matches!(app.mode, Mode::Form(_));
-    let foot_height = if form { 3 } else { 1 }.min(area.height);
+    let foot_height = match app.mode {
+        Mode::Form(Form {
+            kind: FormKind::Create { .. },
+            ..
+        }) => 8,
+        Mode::Form(_) => 3,
+        _ => 1,
+    }
+    .min(area.height);
     let body = Rect {
         height: area.height - foot_height,
         ..area
@@ -34,7 +41,7 @@ pub fn render(area: Rect, buf: &mut Buffer, app: &mut App) -> Option<Position> {
         ..area
     };
     render_body(body, buf, app);
-    if form {
+    if matches!(app.mode, Mode::Form(_)) {
         return render_form(foot, buf, app);
     }
     if foot.height > 0 {
@@ -313,69 +320,142 @@ fn status_bar(app: &App, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-fn render_form(area: Rect, buf: &mut Buffer, app: &App) -> Option<Position> {
-    let Mode::Form(f) = &app.mode else {
+fn render_form(area: Rect, buf: &mut Buffer, app: &mut App) -> Option<Position> {
+    let Mode::Form(f) = &mut app.mode else {
         return None;
     };
     let focus = Style::new().add_modifier(Modifier::BOLD).fg(Color::Cyan);
-    let border = |on: bool| if on { focus } else { Style::new() };
-    let create = f.target.is_none();
-    let prio = Rect {
-        width: if create { 6.min(area.width) } else { 0 },
+    let focused = f.focus;
+    let border = |field| {
+        if focused == field {
+            focus
+        } else {
+            Style::new()
+        }
+    };
+    let top = Rect {
+        height: area.height.min(3),
         ..area
+    };
+    let prio = Rect {
+        width: if matches!(f.kind, FormKind::Create { .. }) {
+            6.min(area.width)
+        } else {
+            0
+        },
+        ..top
     };
     let title = Rect {
-        x: area.x + prio.width,
-        width: area.width - prio.width,
-        ..area
+        x: top.x + prio.width,
+        width: top.width - prio.width,
+        ..top
     };
 
-    let (label, hints) = if let Some(task) = &f.target {
-        (format!("rename {}", task.name()), "⏎ rename, esc")
-    } else {
-        Block::bordered()
-            .title("prio")
-            .border_style(border(f.in_prio))
-            .render(prio, buf);
-        let hints = if app.columns.len() > 1 {
-            "⏎ create, tab project, esc"
-        } else {
-            "⏎ create, esc"
-        };
-        (format!("title ({})", app.columns[f.col].project), hints)
+    let mut prio_cursor = None;
+    let mut desc_cursor = None;
+    let title_block = Block::bordered().border_style(border(FormFocus::Title));
+    let title_block = match &mut f.kind {
+        FormKind::Rename(task) => title_block
+            .title(format!("rename {}", task.name()))
+            .title_bottom(Line::from(" ⏎ rename, esc ").right_aligned()),
+        FormKind::Create {
+            letter,
+            description,
+        } => {
+            Block::bordered()
+                .title("prio")
+                .border_style(border(FormFocus::Prio))
+                .render(prio, buf);
+            if prio.height >= 3 && prio.width >= 3 {
+                let inner = Position::new(prio.x + 1, prio.y + 1);
+                buf.set_stringn(inner.x, inner.y, letter.to_string(), 1, Style::new());
+                prio_cursor = Some(inner);
+            }
+            let desc = Rect {
+                y: top.bottom(),
+                height: area.height - top.height,
+                ..area
+            };
+            let hints = if app.columns.len() > 1 {
+                " ⏎ create, tab project, esc "
+            } else {
+                " ⏎ create, esc "
+            };
+            desc_cursor = render_description(
+                desc,
+                buf,
+                description,
+                border(FormFocus::Description),
+                hints,
+            );
+            title_block.title(format!("title ({})", app.columns[f.col].project))
+        }
     };
-    Block::bordered()
-        .title(label)
-        .title_bottom(Line::from(format!(" {hints} ")).right_aligned())
-        .border_style(border(!f.in_prio))
-        .render(title, buf);
-    if area.height < 3 || title.width < 3 {
+    title_block.render(title, buf);
+    let title_cursor = if title.height >= 3 && title.width >= 3 {
+        let inner = Position::new(title.x + 1, title.y + 1);
+        let width = (title.width - 2) as usize;
+        let (start, cursor_x) = title_window(f, width);
+        let shown: String = f.title[start..].iter().collect();
+        buf.set_stringn(inner.x, inner.y, shown, width, Style::new());
+        Some(Position::new(inner.x + cursor_x as u16, inner.y))
+    } else {
+        None
+    };
+    match focused {
+        FormFocus::Prio => prio_cursor,
+        FormFocus::Title => title_cursor,
+        FormFocus::Description => desc_cursor,
+    }
+}
+
+fn render_description(
+    area: Rect,
+    buf: &mut Buffer,
+    description: &mut Description,
+    border: Style,
+    hints: &str,
+) -> Option<Position> {
+    let block = Block::bordered()
+        .title("description")
+        .title_bottom(Line::from(hints).right_aligned())
+        .border_style(border);
+    let inner = block.inner(area);
+    block.render(area, buf);
+    let width = inner.width as usize;
+    let height = inner.height as usize;
+    description.width = width.max(1);
+    if width == 0 || height == 0 {
         return None;
     }
-    if create {
+    let (rows, row, column) = description.layout();
+    description.scroll = description
+        .scroll
+        .min(rows.len().saturating_sub(height))
+        .clamp((row + 1).saturating_sub(height), row);
+    for (visible, &start) in rows
+        .iter()
+        .skip(description.scroll)
+        .take(height)
+        .enumerate()
+    {
+        let end = rows
+            .get(description.scroll + visible + 1)
+            .copied()
+            .unwrap_or(description.text.len());
+        let shown: String = description.text[start..end].iter().collect();
         buf.set_stringn(
-            prio.x + 1,
-            prio.y + 1,
-            f.letter.to_string(),
-            1,
+            inner.x,
+            inner.y + visible as u16,
+            shown,
+            width,
             Style::new(),
         );
     }
-    let inner = Position::new(title.x + 1, title.y + 1);
-    let (start, cursor_x) = title_window(f, (title.width - 2) as usize);
-    let shown: String = f.title[start..].iter().collect();
-    buf.set_stringn(
-        inner.x,
-        inner.y,
-        shown,
-        (title.width - 2) as usize,
-        Style::new(),
-    );
-    Some(if f.in_prio {
-        Position::new(prio.x + 1, prio.y + 1)
-    } else {
-        Position::new(inner.x + cursor_x as u16, inner.y)
-    })
+    Some(Position::new(
+        inner.x + column as u16,
+        inner.y + (row - description.scroll) as u16,
+    ))
 }
 
 /// The first title character shown, scrolled so the text cursor stays in a box
@@ -387,11 +467,6 @@ fn title_window(f: &Form, width: usize) -> (usize, usize) {
         start += 1;
     }
     (start, width_of(&f.title[start..f.pos]))
-}
-
-fn char_width(c: char) -> usize {
-    let mut b = [0; 4];
-    c.encode_utf8(&mut b).cell_width() as usize
 }
 
 pub fn text_width(s: &str) -> usize {
@@ -750,13 +825,13 @@ mod tests {
     }
 
     #[test]
-    fn the_form_is_two_boxes_on_the_bottom_rows() {
+    fn the_create_form_uses_eight_rows_at_the_bottom() {
         let (mut a, _tmp) = app(true);
         key(&mut a, KeyCode::Char('n'));
         for c in "fix the sensor".chars() {
             key(&mut a, KeyCode::Char(c));
         }
-        let mut t = draw(&mut a, 48, 12);
+        let mut t = draw(&mut a, 48, 17);
         let got = lines(&t);
         assert_eq!(
             got[8], "  N050 shipped",
@@ -764,23 +839,32 @@ mod tests {
         );
         assert!(got[9].starts_with("┌prio┐┌title (proj)─"), "{}", got[9]);
         assert_eq!(got[10], format!("│N   ││fix the sensor{}│", " ".repeat(26)));
-        assert!(
-            got[11].starts_with("└────┘└") && got[11].contains("⏎ create, tab project, esc"),
-            "{}",
-            got[11]
-        );
+        assert_eq!(got[11], format!("└────┘└{}┘", "─".repeat(40)));
+        assert_eq!(got[12], format!("┌description{}┐", "─".repeat(35)));
+        assert_eq!(got[13..16], vec![format!("│{}│", " ".repeat(46)); 3]);
+        assert!(got[16].ends_with(" ⏎ create, tab project, esc ┘"));
+        assert!(modifier(&t, 6, 9).contains(Modifier::BOLD));
         assert_eq!(t.get_cursor_position().unwrap(), Position::new(21, 10));
 
         key(&mut a, KeyCode::Home);
         key(&mut a, KeyCode::Left);
         key(&mut a, KeyCode::Tab);
-        let mut t = draw(&mut a, 48, 12);
+        let mut t = draw(&mut a, 48, 17);
         assert!(lines(&t)[9].starts_with("┌prio┐┌title (widget)─"));
         assert_eq!(
             t.get_cursor_position().unwrap(),
             Position::new(1, 10),
             "in the prio box"
         );
+        assert!(modifier(&t, 0, 9).contains(Modifier::BOLD));
+
+        key(&mut a, KeyCode::Down);
+        let mut t = draw(&mut a, 48, 17);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(1, 13));
+        assert!(modifier(&t, 0, 12).contains(Modifier::BOLD));
+        assert_eq!(t.backend().buffer()[(0, 12)].fg, Color::Cyan);
+        assert!(!modifier(&t, 0, 9).contains(Modifier::BOLD));
+        assert!(!modifier(&t, 6, 9).contains(Modifier::BOLD));
     }
 
     #[test]
@@ -804,7 +888,153 @@ mod tests {
             key(&mut a, KeyCode::Char(c));
         }
         let mut t = draw(&mut a, 20, 6);
-        assert_eq!(lines(&t)[4], "│N   ││pqrstuvwxyz │");
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(18, 4));
+        assert_eq!(lines(&t)[1], "│N   ││pqrstuvwxyz │");
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(18, 1));
+    }
+
+    #[test]
+    fn the_description_scrolls_one_row_when_the_cursor_leaves_the_window() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        key(&mut a, KeyCode::Down);
+        for c in "aaaaa界bcde333333444444zz".chars() {
+            key(&mut a, KeyCode::Char(c));
+        }
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(&lines(&t)[4..7], ["│333333│", "│444444│", "│zz    │"]);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(3, 6));
+
+        for _ in 0..2 {
+            key(&mut a, KeyCode::Up);
+        }
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(&lines(&t)[4..7], ["│333333│", "│444444│", "│zz    │"]);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(3, 4));
+
+        key(&mut a, KeyCode::Up);
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(&lines(&t)[4..7], ["│界bcde│", "│333333│", "│444444│"]);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(3, 4));
+
+        key(&mut a, KeyCode::Up);
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(&lines(&t)[4..7], ["│aaaaa │", "│界bcde│", "│333333│"]);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(3, 4));
+
+        key(&mut a, KeyCode::Down);
+        for _ in 0..3 {
+            key(&mut a, KeyCode::Right);
+        }
+        key(&mut a, KeyCode::Up);
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(5, 4));
+    }
+
+    #[test]
+    fn up_past_a_short_row_lands_on_its_last_character() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        key(&mut a, KeyCode::Down);
+        for c in "aaaaa界bcde".chars() {
+            key(&mut a, KeyCode::Char(c));
+        }
+        key(&mut a, KeyCode::Left);
+        draw(&mut a, 8, 8);
+        key(&mut a, KeyCode::Up);
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(5, 4));
+    }
+
+    #[test]
+    fn home_end_span_the_text_and_scroll_shrinks_with_it() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        key(&mut a, KeyCode::Down);
+        for c in "aaaaa界bcde333333444444zz".chars() {
+            key(&mut a, KeyCode::Char(c));
+        }
+        draw(&mut a, 8, 8);
+        key(&mut a, KeyCode::Up);
+        key(&mut a, KeyCode::Home);
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(&lines(&t)[4..7], ["│aaaaa │", "│界bcde│", "│333333│"]);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(1, 4));
+        key(&mut a, KeyCode::End);
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(&lines(&t)[4..7], ["│333333│", "│444444│", "│zz    │"]);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(3, 6));
+
+        for _ in 0..9 {
+            key(&mut a, KeyCode::Backspace);
+        }
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(&lines(&t)[4..7], ["│aaaaa │", "│界bcde│", "│33333 │"]);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(6, 6));
+    }
+
+    #[test]
+    fn vertical_motion_uses_cells_and_never_lands_after_a_full_row() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        key(&mut a, KeyCode::Down);
+        for c in "123456界abcd".chars() {
+            key(&mut a, KeyCode::Char(c));
+        }
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(1, 6));
+
+        key(&mut a, KeyCode::Char('Q'));
+        key(&mut a, KeyCode::Down);
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(2, 6));
+
+        key(&mut a, KeyCode::Up);
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(1, 5));
+        key(&mut a, KeyCode::Up);
+        for _ in 0..5 {
+            key(&mut a, KeyCode::Right);
+        }
+        key(&mut a, KeyCode::Down);
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(6, 5));
+        key(&mut a, KeyCode::Down);
+        let mut t = draw(&mut a, 8, 8);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(2, 6));
+    }
+
+    #[test]
+    fn a_short_create_form_keeps_its_hints_and_shows_only_the_text_rows_that_fit() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        key(&mut a, KeyCode::Down);
+        draw(&mut a, 22, 6);
+        for c in "12345678901234567890abc".chars() {
+            key(&mut a, KeyCode::Char(c));
+        }
+        let mut t = draw(&mut a, 22, 6);
+        assert_eq!(lines(&t)[4], "│abc                 │");
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(4, 4));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 22, 5));
+        assert_eq!(render(buf.area, &mut buf, &mut a), None);
+        let t = draw(&mut a, 22, 5);
+        assert!(lines(&t)[3].starts_with("┌description"));
+        assert!(lines(&t)[4].ends_with(" ⏎ create, esc ┘"));
+    }
+
+    #[test]
+    fn an_overwide_character_takes_one_row_and_is_clipped() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Char('界'));
+        key(&mut a, KeyCode::Char('a'));
+        let mut t = draw(&mut a, 3, 8);
+        assert_eq!(&lines(&t)[4..7], ["│ │", "│a│", "│ │"]);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(1, 6));
+        key(&mut a, KeyCode::Up);
+        key(&mut a, KeyCode::Up);
+        let mut t = draw(&mut a, 3, 8);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(1, 4));
     }
 }
