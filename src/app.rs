@@ -114,17 +114,29 @@ impl Description {
         }
     }
 
-    /// Row start offsets, then the cursor's row and cell within it.
+    /// Row start offsets, then the cursor's row and cell within it. Rows
+    /// break between words, after the spaces; a word wider than a row breaks
+    /// per character.
     pub fn layout(&self) -> (Vec<usize>, usize, usize) {
         let mut rows = vec![0];
         let mut column = 0;
         for (i, &c) in self.text.iter().enumerate() {
-            let width = char_width(c);
-            if column > 0 && column + width > self.width {
+            let starts_word = c != ' ' && i > 0 && self.text[i - 1] == ' ';
+            let needs: usize = if starts_word {
+                self.text[i..]
+                    .iter()
+                    .take_while(|&&c| c != ' ')
+                    .copied()
+                    .map(char_width)
+                    .sum()
+            } else {
+                char_width(c)
+            };
+            if column > 0 && column + needs > self.width {
                 rows.push(i);
                 column = 0;
             }
-            column += width;
+            column += char_width(c);
             // A full row ends at the next row's first cursor position.
             if column >= self.width {
                 rows.push(i + 1);
@@ -159,6 +171,82 @@ pub fn char_width(c: char) -> usize {
     c.encode_utf8(&mut bytes).cell_width() as usize
 }
 
+/// A word-wise edit, from the keys terminals send for Ctrl+Backspace,
+/// Ctrl+Delete and Ctrl+arrows.
+#[derive(Clone, Copy)]
+enum WordKey {
+    DeleteBack,
+    DeleteForward,
+    Left,
+    Right,
+}
+
+impl WordKey {
+    fn of(key: KeyEvent) -> Option<WordKey> {
+        const ALT: KeyModifiers = KeyModifiers::ALT;
+        const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+        Some(match (key.code, key.modifiers) {
+            (KeyCode::Backspace, ALT) | (KeyCode::Char('w' | 'h'), CTRL) => WordKey::DeleteBack,
+            (KeyCode::Char('d'), ALT) | (KeyCode::Delete, CTRL) => WordKey::DeleteForward,
+            (KeyCode::Left, CTRL) => WordKey::Left,
+            (KeyCode::Right, CTRL) => WordKey::Right,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Space,
+    Word,
+    Punct,
+}
+
+fn class(c: char) -> CharClass {
+    if c.is_whitespace() {
+        CharClass::Space
+    } else if c.is_alphanumeric() || c == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+/// How many of `chars` a word key spans: any whitespace, then one run of
+/// word characters or of punctuation.
+fn word_len(chars: impl Iterator<Item = char>) -> usize {
+    let mut classes = chars.map(class).peekable();
+    let mut len = 0;
+    while classes.next_if_eq(&CharClass::Space).is_some() {
+        len += 1;
+    }
+    if let Some(run) = classes.next() {
+        len += 1;
+        while classes.next_if_eq(&run).is_some() {
+            len += 1;
+        }
+    }
+    len
+}
+
+fn edit_word(text: &mut Vec<char>, pos: &mut usize, word: WordKey) {
+    let start = || *pos - word_len(text[..*pos].iter().rev().copied());
+    let end = || *pos + word_len(text[*pos..].iter().copied());
+    match word {
+        WordKey::DeleteBack => {
+            let start = start();
+            text.drain(start..*pos);
+            *pos = start;
+        }
+        WordKey::DeleteForward => {
+            let end = end();
+            text.drain(*pos..end);
+        }
+        WordKey::Left => *pos = start(),
+        WordKey::Right => *pos = end(),
+    }
+}
+
 fn edit_text(text: &mut Vec<char>, pos: &mut usize, code: KeyCode) {
     match code {
         KeyCode::Char(c) => {
@@ -181,6 +269,16 @@ fn edit_text(text: &mut Vec<char>, pos: &mut usize, code: KeyCode) {
 }
 
 impl Form {
+    fn edit_word(&mut self, word: WordKey) {
+        match (&mut self.kind, self.focus) {
+            (FormKind::Create { description, .. }, FormFocus::Description) => {
+                edit_word(&mut description.text, &mut description.pos, word);
+            }
+            (_, FormFocus::Title) => edit_word(&mut self.title, &mut self.pos, word),
+            _ => {}
+        }
+    }
+
     fn edit(&mut self, code: KeyCode) {
         match (&mut self.kind, self.focus, code) {
             (FormKind::Create { .. }, FormFocus::Prio | FormFocus::Title, KeyCode::Down) => {
@@ -460,15 +558,18 @@ impl App {
             return vec![];
         }
         self.last_key = now;
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            return if key.code == KeyCode::Char('c') {
-                vec![Effect::Quit]
-            } else {
-                vec![]
-            };
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return vec![Effect::Quit];
         }
-        // Bare keys only: tmux owns Alt.
-        if key.modifiers.contains(KeyModifiers::ALT) {
+        // A chord never acts as its bare key. Only a form's word keys act,
+        // Alt ones included: tmux owns Alt but passes those through.
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            if let (Mode::Form(f), Some(word)) = (&mut self.mode, WordKey::of(key)) {
+                f.edit_word(word);
+            }
             return vec![];
         }
         match self.mode {
@@ -1887,6 +1988,212 @@ mod tests {
         assert_eq!(key(&mut a, KeyCode::Char('q')), vec![]);
         let Mode::Form(f) = &a.mode else { panic!() };
         assert_eq!(f.title, vec!['q']);
+    }
+
+    fn chord(a: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Vec<Effect> {
+        a.on_key(KeyEvent::new(code, modifiers), Instant::now())
+    }
+
+    const ALT: KeyModifiers = KeyModifiers::ALT;
+    const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+
+    /// The focused text field's text, `|` at its cursor.
+    fn field(a: &App) -> String {
+        let Mode::Form(f) = &a.mode else {
+            panic!("no form")
+        };
+        let (text, pos) = match (&f.kind, f.focus) {
+            (FormKind::Create { description, .. }, FormFocus::Description) => {
+                (&description.text, description.pos)
+            }
+            _ => (&f.title, f.pos),
+        };
+        let mut shown: String = text[..pos].iter().collect();
+        shown.push('|');
+        shown.extend(&text[pos..]);
+        shown
+    }
+
+    #[test]
+    fn every_ctrl_backspace_encoding_deletes_a_word_back() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        chars(&mut a, "src/app.rs");
+        chord(&mut a, KeyCode::Backspace, ALT);
+        assert_eq!(field(&a), "src/app.|");
+        chord(&mut a, KeyCode::Char('w'), CTRL);
+        assert_eq!(field(&a), "src/app|");
+        chord(&mut a, KeyCode::Char('h'), CTRL);
+        assert_eq!(field(&a), "src/|");
+
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        chars(&mut a, "foo bar  ");
+        chord(&mut a, KeyCode::Char('w'), CTRL);
+        assert_eq!(field(&a), "foo |");
+        key(&mut a, KeyCode::Home);
+        chord(&mut a, KeyCode::Char('w'), CTRL);
+        assert_eq!(field(&a), "|foo ", "nothing before the start");
+
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        chars(&mut a, "a::b->c");
+        chord(&mut a, KeyCode::Char('w'), CTRL);
+        assert_eq!(field(&a), "a::b->|");
+        chord(&mut a, KeyCode::Char('w'), CTRL);
+        assert_eq!(field(&a), "a::b|");
+        key(&mut a, KeyCode::Left);
+        chord(&mut a, KeyCode::Char('d'), ALT);
+        assert_eq!(field(&a), "a::|");
+        key(&mut a, KeyCode::Home);
+        chord(&mut a, KeyCode::Right, CTRL);
+        chord(&mut a, KeyCode::Char('d'), ALT);
+        assert_eq!(field(&a), "a|");
+    }
+
+    #[test]
+    fn every_ctrl_delete_encoding_deletes_a_word_forward() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        chars(&mut a, "  foo.bar_baz qux");
+        key(&mut a, KeyCode::Home);
+        chord(&mut a, KeyCode::Char('d'), ALT);
+        assert_eq!(field(&a), "|.bar_baz qux");
+        chord(&mut a, KeyCode::Delete, CTRL);
+        assert_eq!(field(&a), "|bar_baz qux");
+        chord(&mut a, KeyCode::Delete, CTRL);
+        assert_eq!(field(&a), "| qux");
+        key(&mut a, KeyCode::End);
+        chord(&mut a, KeyCode::Char('d'), ALT);
+        assert_eq!(field(&a), " qux|", "nothing after the end");
+    }
+
+    #[test]
+    fn ctrl_arrows_move_by_word_and_stay_in_the_title() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        chars(&mut a, "fix app.rs now");
+        chord(&mut a, KeyCode::Left, CTRL);
+        assert_eq!(field(&a), "fix app.rs |now");
+        chord(&mut a, KeyCode::Left, CTRL);
+        assert_eq!(field(&a), "fix app.|rs now");
+        key(&mut a, KeyCode::Home);
+        chord(&mut a, KeyCode::Left, CTRL);
+        let Mode::Form(f) = &a.mode else { panic!() };
+        assert_eq!(f.focus, FormFocus::Title, "no hop to the prio box");
+        chord(&mut a, KeyCode::Right, CTRL);
+        assert_eq!(field(&a), "fix| app.rs now");
+        chord(&mut a, KeyCode::Right, CTRL);
+        assert_eq!(field(&a), "fix app|.rs now");
+    }
+
+    #[test]
+    fn the_word_keys_work_in_the_description_and_the_rename_box() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        key(&mut a, KeyCode::Down);
+        chars(&mut a, "hello big world");
+        chord(&mut a, KeyCode::Left, CTRL);
+        chord(&mut a, KeyCode::Backspace, ALT);
+        assert_eq!(field(&a), "hello |world");
+        chord(&mut a, KeyCode::Left, CTRL);
+        chord(&mut a, KeyCode::Char('d'), ALT);
+        assert_eq!(field(&a), "| world");
+        chord(&mut a, KeyCode::Right, CTRL);
+        assert_eq!(field(&a), " world|");
+
+        let (mut a, _tmp) = renaming_beta();
+        chars(&mut a, "-two");
+        chord(&mut a, KeyCode::Char('w'), CTRL);
+        assert_eq!(field(&a), "beta-|");
+    }
+
+    #[test]
+    fn only_the_word_chords_reach_a_form_and_ctrl_c_still_quits() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        chars(&mut a, "x ab");
+        chord(&mut a, KeyCode::Char('q'), ALT);
+        chord(&mut a, KeyCode::Char('a'), CTRL);
+        chord(&mut a, KeyCode::Char('x'), CTRL | ALT);
+        assert_eq!(field(&a), "x ab|");
+        chord(&mut a, KeyCode::Char('w'), CTRL);
+        assert_eq!(field(&a), "x |");
+        chars(&mut a, "ab");
+
+        key(&mut a, KeyCode::Home);
+        key(&mut a, KeyCode::Left); // into prio
+        chord(&mut a, KeyCode::Char('d'), ALT);
+        chord(&mut a, KeyCode::Char('w'), CTRL);
+        chord(&mut a, KeyCode::Right, CTRL);
+        let Mode::Form(f) = &a.mode else { panic!() };
+        assert_eq!(f.focus, FormFocus::Prio, "Ctrl+Right is no Right");
+        assert!(matches!(f.kind, FormKind::Create { letter: 'N', .. }));
+        assert_eq!(f.title.iter().collect::<String>(), "x ab");
+
+        assert_eq!(chord(&mut a, KeyCode::Char('c'), CTRL), vec![Effect::Quit]);
+    }
+
+    #[test]
+    fn word_chords_act_only_in_a_form() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Down);
+        let before = a.cursor.clone();
+        assert_eq!(chord(&mut a, KeyCode::Char('w'), CTRL), vec![]);
+        assert_eq!(chord(&mut a, KeyCode::Down, CTRL), vec![]);
+        assert_eq!(chord(&mut a, KeyCode::Char('d'), ALT), vec![]);
+        assert_eq!(a.cursor, before);
+        assert!(matches!(a.mode, Mode::Normal));
+        key(&mut a, KeyCode::Down); // N001
+        key(&mut a, KeyCode::Char('m'));
+        assert_eq!(
+            chord(&mut a, KeyCode::Char('d'), ALT),
+            vec![],
+            "Alt+d is no move to done"
+        );
+        assert!(matches!(a.mode, Mode::Move(_)));
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Char('n'));
+        chars(&mut a, "a b");
+        chord(&mut a, KeyCode::Char('w'), CTRL);
+        assert_eq!(field(&a), "a |");
+    }
+
+    /// The description's rows at `width` cells, as drawn.
+    fn wrapped(text: &str, width: usize) -> Vec<String> {
+        let mut d = Description::new();
+        d.text = text.chars().collect();
+        d.width = width;
+        let (starts, _, _) = d.layout();
+        let ends = starts.iter().skip(1).copied().chain([d.text.len()]);
+        starts
+            .iter()
+            .zip(ends)
+            .map(|(&s, e)| d.text[s..e].iter().collect())
+            .collect()
+    }
+
+    #[test]
+    fn the_description_wraps_between_words() {
+        assert_eq!(wrapped("hello world foo", 10), ["hello ", "world foo"]);
+        assert_eq!(wrapped("a bbb cc", 4), ["a ", "bbb ", "cc"]);
+        assert_eq!(wrapped("abcd 界界界", 10), ["abcd ", "界界界"]);
+        assert_eq!(wrapped("aa bb-cc", 6), ["aa ", "bb-cc"], "spaces only");
+    }
+
+    #[test]
+    fn a_word_wider_than_a_row_starts_a_row_then_breaks_per_character() {
+        assert_eq!(
+            wrapped("ab abcdefghijkl x", 10),
+            ["ab ", "abcdefghij", "kl x"]
+        );
+        assert_eq!(wrapped("abcdefghijkl", 10), ["abcdefghij", "kl"]);
+    }
+
+    #[test]
+    fn a_space_past_a_full_row_starts_the_next_one() {
+        assert_eq!(wrapped("xy abcde fg", 5), ["xy ", "abcde", " fg"]);
+        assert_eq!(wrapped("hello abcd", 10), ["hello abcd", ""]);
     }
 
     #[test]

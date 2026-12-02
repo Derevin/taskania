@@ -59,6 +59,7 @@ Shows the current directory's project; `--with` adds a second project's list, ri
 | `p` | set the priority letter, A to Z |
 | `r` | rename an open task by editing its filename slug |
 | `n` | create a task with a priority letter, a title and an optional description for its body |
+| `Ctrl-Backspace` `Ctrl-Delete` `Ctrl-←` `Ctrl-→` | in a form's text: delete a word back or forward, move a word left or right |
 | `v` | view menu: `←` `→` move the done window's start a day, `Enter` applies it; `d` `s` toggle row dates, the stale section; `Esc` closes |
 | `q` `Ctrl-C` | quit |
 

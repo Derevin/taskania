@@ -30,6 +30,7 @@ Below the open queue come done then canceled since a marker 7 days back.
 Keys: up/down move the row cursor, left/right hop to that column, esc hides it.
 On a row: enter edits, m moves, p sets the priority, r renames.
 n creates a task with a priority letter, title and optional description.
+In a form, ctrl-backspace/delete delete a word, ctrl-left/right move by one.
 v opens the view menu: left/right move the done-since marker, enter applies it,
 d s toggle row dates and the stale section, esc closes. q or ctrl-c quits.";
 

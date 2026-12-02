@@ -946,6 +946,27 @@ mod tests {
     }
 
     #[test]
+    fn the_description_breaks_rows_between_words() {
+        let (mut a, _tmp) = app(false);
+        key(&mut a, KeyCode::Char('n'));
+        key(&mut a, KeyCode::Down);
+        for c in "hello world foo".chars() {
+            key(&mut a, KeyCode::Char(c));
+        }
+        let mut t = draw(&mut a, 12, 8);
+        assert_eq!(&lines(&t)[4..6], ["│hello     │", "│world foo │"]);
+        assert_eq!(t.get_cursor_position().unwrap(), Position::new(10, 5));
+
+        key(&mut a, KeyCode::Up);
+        let mut t = draw(&mut a, 12, 8);
+        assert_eq!(
+            t.get_cursor_position().unwrap(),
+            Position::new(6, 4),
+            "on the trailing space, just after the word"
+        );
+    }
+
+    #[test]
     fn home_end_span_the_text_and_scroll_shrinks_with_it() {
         let (mut a, _tmp) = app(false);
         key(&mut a, KeyCode::Char('n'));
