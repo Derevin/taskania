@@ -5,6 +5,7 @@
 //! tasks repo.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -87,8 +88,15 @@ impl Sandbox {
     }
 
     fn run_in(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(BIN)
-            .args(args)
+        self.command(cwd, args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.args(args)
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.root.join("home"))
             .env("TASKS_ROOT", self.tasks())
@@ -97,15 +105,29 @@ impl Sandbox {
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+            .current_dir(cwd);
+        cmd
     }
 
     /// Run, expecting success; returns stdout.
     fn ok(&self, args: &[&str]) -> String {
         let out = self.run(args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        text(&out.stdout)
+    }
+
+    /// Run with `input` on stdin, expecting success; returns stdout.
+    fn ok_piped(&self, args: &[&str], input: &str) -> String {
+        let mut child = self
+            .command(&self.root.join("widget"), args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A run that never reads stdin may exit first: a broken pipe is fine.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
         text(&out.stdout)
     }
@@ -899,6 +921,95 @@ fn create_makes_the_cwds_project_but_not_a_named_one() {
         "--- Created: proj/N001-from-afar.md ---\n"
     );
     assert!(s.tasks().join("proj/todo/N001-from-afar.md").is_file());
+}
+
+#[test]
+fn create_writes_a_given_body_under_the_title() {
+    let s = Sandbox::new();
+    assert_eq!(
+        s.ok(&[
+            "create",
+            "-b",
+            "\n  Do the thing.\n\nThen the other.  \n\n",
+            "Fix:",
+            "the (API)"
+        ]),
+        "--- Created: widget/N001-fix-the-api.md ---\n"
+    );
+    assert_eq!(
+        s.body("todo", "N001-fix-the-api.md"),
+        "# Fix: the (API)\n\nDo the thing.\n\nThen the other.\n"
+    );
+    assert_eq!(s.subject(), "Add: fix-the-api");
+    assert!(s.pushed());
+
+    s.ok(&["create", "--body", "# Own heading\n\nText.", "own"]);
+    assert_eq!(s.body("todo", "N002-own.md"), "# Own heading\n\nText.\n");
+    s.ok(&["create", "-bGlued.", " glued "]);
+    assert_eq!(s.body("todo", "N003-glued.md"), "# glued\n\nGlued.\n");
+    s.ok(&["create", "-b", "## Context\nx", "sub"]);
+    assert_eq!(s.body("todo", "N004-sub.md"), "# sub\n\n## Context\nx\n");
+
+    fs::write(s.root.join("body.md"), "From a file.\n").unwrap();
+    s.ok(&["create", "--body-file", "../body.md", "relative"]);
+    assert_eq!(
+        s.body("todo", "N005-relative.md"),
+        "# relative\n\nFrom a file.\n"
+    );
+    let glued = format!("-F{}", s.root.join("body.md").display());
+    s.ok(&["create", &glued, "absolute"]);
+    assert_eq!(
+        s.body("todo", "N006-absolute.md"),
+        "# absolute\n\nFrom a file.\n"
+    );
+    assert_eq!(
+        s.ok_piped(&["create", "-F", "-", "piped"], "From stdin.\n"),
+        "--- Created: widget/N007-piped.md ---\n"
+    );
+    assert_eq!(s.body("todo", "N007-piped.md"), "# piped\n\nFrom stdin.\n");
+    s.ok_piped(&["create", "-F", "-", "own piped"], "\n# Own\n\nText.\n");
+    assert_eq!(s.body("todo", "N008-own-piped.md"), "# Own\n\nText.\n");
+}
+
+#[test]
+fn a_blank_or_absent_body_makes_a_reminder_task() {
+    let s = Sandbox::new();
+    s.ok(&["create", "-b", " \n\t", "blank"]);
+    assert_eq!(s.body("todo", "N001-blank.md"), "");
+    fs::write(s.root.join("empty.md"), "").unwrap();
+    s.ok(&["create", "-F", "../empty.md", "empty file"]);
+    assert_eq!(s.body("todo", "N002-empty-file.md"), "");
+    s.ok_piped(&["create", "-F", "-", "blank stdin"], "\n\n");
+    assert_eq!(s.body("todo", "N003-blank-stdin.md"), "");
+    // Stdin is read only for -F -.
+    s.ok_piped(&["create", "no flag"], "Not a body.\n");
+    assert_eq!(s.body("todo", "N004-no-flag.md"), "");
+}
+
+#[test]
+fn a_refused_body_writes_nothing_and_takes_no_id() {
+    let s = Sandbox::new();
+    assert_eq!(
+        s.refused(&["create", "-b", "a", "-F", "-", "both"]),
+        "taskania: create takes at most one --body or --body-file"
+    );
+    let err = s.refused(&["create", "-F", "../missing.md", "missing"]);
+    assert!(
+        err.starts_with("error: cannot read ../missing.md: "),
+        "{err}"
+    );
+    let err = s.refused(&["create", "--project", "nope", "-b", "x", "t"]);
+    assert!(err.starts_with("error: tasks dir not found: "), "{err}");
+    assert_eq!(s.refused(&["create", "-b", "x"]), "error: title required");
+    fs::write(s.root.join("binary"), [0xff, 0xfe]).unwrap();
+    let err = s.refused(&["create", "-F", "../binary", "binary"]);
+    assert!(err.starts_with("error: cannot read ../binary: "), "{err}");
+    assert_eq!(
+        fs::read_dir(s.tasks().join("widget/todo")).unwrap().count(),
+        0
+    );
+    s.ok(&["create", "-b", "x", "after"]);
+    assert!(s.at("todo", "N001-after.md"));
 }
 
 #[test]

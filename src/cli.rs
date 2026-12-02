@@ -1,7 +1,10 @@
 //! The verbs: each makes one change or read and returns what it prints.
 
+use std::fs;
+use std::io;
+
 use crate::Ctx;
-use crate::args::{ListArgs, Verb};
+use crate::args::{Body, ListArgs, Verb};
 use crate::listing::{self, Spec, Status};
 use crate::tasks::Tasks;
 
@@ -20,11 +23,40 @@ pub fn run(ctx: &Ctx, project: Option<String>, verb: Verb) -> Result<String, Str
         Verb::Move { file, to } => tasks.move_task(&project()?, &file, &to),
         Verb::Reprioritize { task, letter } => tasks.reprioritize(&project()?, &task, &letter),
         Verb::Rename { task, title } => tasks.rename(&project()?, &task, &title),
-        // A project named by hand must exist: a typo must not start a new one.
-        Verb::Create { letter, title } => tasks.create(&project()?, !explicit, &letter, &title, ""),
+        Verb::Create { letter, title, body } => {
+            let project = project()?;
+            let body = match body {
+                Some(b) => with_heading(&title, &read_body(ctx, b)?),
+                None => String::new(),
+            };
+            // A project named by hand must exist: a typo must not start a new one.
+            tasks.create(&project, !explicit, &letter, &title, &body)
+        }
         Verb::Commit(message) => tasks.commit(&message),
     };
     tasks.publish_one(change)
+}
+
+fn read_body(ctx: &Ctx, body: Body) -> Result<String, String> {
+    match body {
+        Body::Text(text) => Ok(text),
+        Body::File(path) if path == "-" => {
+            io::read_to_string(io::stdin()).map_err(|e| format!("error: cannot read stdin: {e}"))
+        }
+        Body::File(path) => fs::read_to_string(ctx.cwd.join(&path))
+            .map_err(|e| format!("error: cannot read {path}: {e}")),
+    }
+}
+
+/// `# TITLE` above the body, unless the body brings its own; a blank body
+/// stays blank, for a reminder task.
+fn with_heading(title: &str, body: &str) -> String {
+    let body = body.trim();
+    if body.is_empty() || body.starts_with("# ") {
+        body.to_string()
+    } else {
+        format!("# {}\n\n{body}", title.trim())
+    }
 }
 
 fn list(tasks: &Tasks, project: &str, a: &ListArgs) -> Result<String, String> {

@@ -14,7 +14,7 @@ Verbs:
   move           move a task by hand
   reprioritize   change a task's priority letter
   rename         change a task's slug
-  create         add a reminder task to todo/
+  create         add a task to todo/, with or without a body
   next-id        print a project's next free task id
   commit         commit and push everything changed in the tasks repo
   project        print the cwd's project
@@ -111,10 +111,13 @@ ID is the task's number alone, e.g. 42. Quote a multi-word title.",
         name: "create",
         project: true,
         help: "\
-Create a reminder task: an empty file in todo/, named by the title. Prints its project and filename.
-Usage: taskania create [--project NAME] [-p LETTER] TITLE...
+Create a task in todo/, named by the title. Prints its project and filename.
+Usage: taskania create [--project NAME] [-p LETTER] [-b|--body TEXT | -F|--body-file FILE] TITLE...
 -p sets the priority letter (default N). The cwd's project is made if it has no tasks yet;
-a --project one must exist.",
+a --project one must exist.
+The body comes from -b, or from FILE with -F (- for stdin). The task file is # TITLE,
+a blank line, then the body; a body opening with its own # heading goes in as is.
+Without a body, or with a blank one, the file is empty: a reminder task.",
     },
     Spec {
         name: "next-id",
@@ -165,10 +168,18 @@ pub enum Verb {
     Move { file: String, to: String },
     Reprioritize { task: String, letter: String },
     Rename { task: String, title: String },
-    Create { letter: String, title: String },
+    Create { letter: String, title: String, body: Option<Body> },
     NextId,
     Commit(String),
     Project,
+}
+
+/// Where `create` takes a task's body from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    Text(String),
+    /// A path, or `-` for stdin.
+    File(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,7 +229,7 @@ fn parse_verb(spec: &Spec, args: &[String]) -> Result<Parsed, String> {
     }
     let mut project = None;
     let mut list = ListArgs::default();
-    let (mut force, mut letter) = (false, None);
+    let (mut force, mut letter, mut body) = (false, None, None);
     let mut positional = Vec::new();
     let mut it = args.iter().peekable();
     while let Some(arg) = it.next() {
@@ -251,6 +262,12 @@ fn parse_verb(spec: &Spec, args: &[String]) -> Result<Parsed, String> {
             ("done", "--force") => force = true,
             ("create", "-p") => letter = Some(value(&mut it, arg)?),
             ("create", p) if p.starts_with("-p") => letter = Some(p[2..].to_string()),
+            ("create", "-b" | "--body") => set_body(&mut body, Body::Text(value(&mut it, arg)?))?,
+            ("create", "-F" | "--body-file") => {
+                set_body(&mut body, Body::File(value(&mut it, arg)?))?
+            }
+            ("create", b) if b.starts_with("-b") => set_body(&mut body, Body::Text(b[2..].into()))?,
+            ("create", f) if f.starts_with("-F") => set_body(&mut body, Body::File(f[2..].into()))?,
             _ => return Err(format!("{name}: unexpected argument: {arg}")),
         }
     }
@@ -286,6 +303,7 @@ fn parse_verb(spec: &Spec, args: &[String]) -> Result<Parsed, String> {
             Verb::Create {
                 letter: letter.unwrap_or_else(|| "N".into()),
                 title: title.join(" "),
+                body,
             }
         }
         "next-id" => Verb::NextId,
@@ -297,6 +315,13 @@ fn parse_verb(spec: &Spec, args: &[String]) -> Result<Parsed, String> {
         return Err(format!("{name}: unexpected argument: {extra}"));
     }
     Ok(Parsed::Run { project, verb })
+}
+
+fn set_body(body: &mut Option<Body>, given: Body) -> Result<(), String> {
+    match body.replace(given) {
+        None => Ok(()),
+        Some(_) => Err("create takes at most one --body or --body-file".into()),
+    }
 }
 
 fn value<'a>(it: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<String, String> {
@@ -449,6 +474,7 @@ mod tests {
         let create = |letter: &str, title: &str| Verb::Create {
             letter: letter.into(),
             title: title.into(),
+            body: None,
         };
         assert_eq!(
             verb(&["create", "fix", "the", "thing"]).1,
@@ -461,6 +487,50 @@ mod tests {
             create("N", "-5 degrees")
         );
         assert_eq!(verb(&["create"]).1, create("N", ""));
+    }
+
+    #[test]
+    fn create_takes_one_body_inline_or_from_a_file() {
+        let body = |argv: &[&str]| match verb(argv).1 {
+            Verb::Create { title, body, .. } => (title, body),
+            other => panic!("{other:?}"),
+        };
+        let text = |s: &str| Some(Body::Text(s.into()));
+        let file = |s: &str| Some(Body::File(s.into()));
+        assert_eq!(
+            body(&["create", "--body", "Do it.", "x", "y"]),
+            ("x y".into(), text("Do it."))
+        );
+        assert_eq!(
+            body(&["create", "x", "-b", "-5 degrees"]).1,
+            text("-5 degrees")
+        );
+        assert_eq!(body(&["create", "-bGlued", "x"]).1, text("Glued"));
+        assert_eq!(
+            body(&["create", "--body-file", "b.md", "x"]).1,
+            file("b.md")
+        );
+        assert_eq!(body(&["create", "-F", "-", "x"]), ("x".into(), file("-")));
+        assert_eq!(body(&["create", "-F-", "x"]).1, file("-"));
+        for argv in [
+            &["create", "-b", "a", "-F", "f", "x"][..],
+            &["create", "--body-file", "f", "--body", "a", "x"],
+            &["create", "-b", "a", "-bc", "x"],
+        ] {
+            assert_eq!(
+                run(argv),
+                Err("create takes at most one --body or --body-file".into())
+            );
+        }
+        assert_eq!(run(&["create", "x", "-b"]), Err("-b needs a value".into()));
+        assert_eq!(
+            run(&["create", "x", "--body-file"]),
+            Err("--body-file needs a value".into())
+        );
+        assert_eq!(
+            run(&["list", "-b", "x"]),
+            Err("list: unexpected argument: -b".into())
+        );
     }
 
     #[test]
