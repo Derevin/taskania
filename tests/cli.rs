@@ -343,6 +343,20 @@ fn project_names_the_cwds_project() {
 }
 
 #[test]
+fn verbs_that_need_a_project_suggest_one_outside_a_checkout() {
+    let s = Sandbox::new();
+    for args in [&["list"][..], &["create", "first"]] {
+        let out = s.run_in(&s.root.join("elsewhere"), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            text(&out.stderr),
+            "error: not in a git repo; pass --project NAME\n",
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn the_projects_conf_defaults_to_the_xdg_config_dir() {
     let s = Sandbox::new();
     let lab = s.checkout("Gadget-dlab-007", None);
@@ -899,28 +913,162 @@ fn a_refused_create_writes_nothing_and_takes_no_id() {
 }
 
 #[test]
-fn create_makes_the_cwds_project_but_not_a_named_one() {
+fn create_requires_an_opt_in_to_start_a_project() {
     let s = Sandbox::new();
-    let err = s.refused(&["create", "--project", "nope", "typo"]);
-    assert!(err.starts_with("error: tasks dir not found"), "{err}");
-    assert!(!s.tasks().join("nope").exists());
+    let tasks = s.tasks();
+    fs::create_dir(tasks.join(".hidden")).unwrap();
+    fs::write(tasks.join("notes"), "").unwrap();
 
     let fresh = s.checkout("fresh", None);
-    let out = s.run_in(&fresh, &["create", "first"]);
+    let before = s.head();
+    let out = s.run_in(&fresh, &["create", "typo"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        text(&out.stderr),
+        format!(
+            "error: no project 'fresh' under {} (has: proj widget); pass --project NAME, or --new-project to start it\n",
+            tasks.display()
+        )
+    );
+    assert!(!tasks.join("fresh").exists());
+    assert_eq!(s.head(), before);
+
+    let out = s.run_in(&fresh, &["create", "--new-project", "first"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), "--- Created: fresh/N001-first.md ---\n");
-    assert!(s.tasks().join("fresh/todo/N001-first.md").is_file());
-    assert!(s.tasks().join("fresh/stale").is_dir());
+    assert!(tasks.join("fresh/todo/N001-first.md").is_file());
+
+    assert_eq!(
+        s.refused(&["create", "--project", "nope", "typo"]),
+        format!(
+            "error: no project 'nope' under {} (has: fresh proj widget); pass --project NAME, or --new-project to start it",
+            tasks.display()
+        )
+    );
+    assert!(!tasks.join("nope").exists());
+    assert_eq!(
+        s.ok(&["create", "--project", "nope", "--new-project", "first"]),
+        "--- Created: nope/N001-first.md ---\n"
+    );
+    assert!(tasks.join("nope/todo/N001-first.md").is_file());
+    for project in ["fresh", "nope"] {
+        for status in STATUSES {
+            assert!(tasks.join(project).join(status).is_dir(), "{project}/{status}");
+        }
+    }
 
     let out = s.run_in(
         &s.root.join("elsewhere"),
         &["create", "--project", "proj", "from afar"],
     );
+    assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
         "--- Created: proj/N001-from-afar.md ---\n"
     );
-    assert!(s.tasks().join("proj/todo/N001-from-afar.md").is_file());
+    assert!(tasks.join("proj/todo/N001-from-afar.md").is_file());
+    assert_eq!(
+        s.ok(&["create", "--project", "proj", "--new-project", "second"]),
+        "--- Created: proj/N002-second.md ---\n"
+    );
+}
+
+#[test]
+fn create_names_no_alternatives_when_the_tasks_root_has_none() {
+    let s = Sandbox::new();
+    let root = s.root.join("empty");
+    let check = || {
+        let out = s
+            .command(&s.root.join("widget"), &["create", "first"])
+            .env("TASKS_ROOT", &root)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            text(&out.stderr),
+            format!(
+                "error: no project 'widget' under {}; pass --project NAME, or --new-project to start it\n",
+                root.display()
+            )
+        );
+        assert!(!root.join("widget").exists());
+    };
+    check();
+    fs::create_dir(&root).unwrap();
+    check();
+}
+
+#[test]
+fn create_requires_a_plain_name_for_a_new_project() {
+    let s = Sandbox::new();
+    let tasks = s.tasks();
+    let absolute = s.root.join("elsewhere");
+    for name in ["", ".", "..", ".hidden", "a/b", absolute.to_str().unwrap()] {
+        assert_eq!(
+            s.refused(&["create", "--project", name, "--new-project", "first"]),
+            format!("error: not a project name: '{name}'")
+        );
+    }
+    for path in [
+        tasks.join("todo"),
+        s.root.join("todo"),
+        tasks.join(".hidden"),
+        tasks.join("a"),
+        absolute.join("todo"),
+    ] {
+        assert!(!path.exists(), "{}", path.display());
+    }
+
+    // Existing dirs that are no plain name are refused without the flag too.
+    for name in [".", "..", absolute.to_str().unwrap()] {
+        assert_eq!(
+            s.refused(&["create", "--project", name, "first"]),
+            format!(
+                "error: no project '{name}' under {} (has: proj widget); pass --project NAME, or --new-project to start it",
+                tasks.display()
+            )
+        );
+    }
+    assert!(!s.root.join("todo").exists());
+    assert!(!absolute.join("todo").exists());
+
+    fs::create_dir(tasks.join(".hidden")).unwrap();
+    assert_eq!(
+        s.ok(&["create", "--project", ".hidden", "--new-project", "first"]),
+        "--- Created: .hidden/N001-first.md ---\n"
+    );
+}
+
+#[test]
+fn create_does_not_restart_a_project_removed_by_the_pull() {
+    // A leading-dot name is never made, so --new-project cannot restart it either.
+    for (name, flags) in [("retired", &[][..]), (".retired", &["--new-project"][..])] {
+        let s = Sandbox::new();
+        let project = s.tasks().join(name);
+        fs::create_dir_all(project.join("todo")).unwrap();
+        s.seed_in(name, "todo", "N001-old.md", "");
+
+        git(&s.root, &["clone", "-q", "-b", "main", "origin.git", "other"]);
+        let other = s.root.join("other");
+        git(&other, &["rm", "-q", &format!("{name}/todo/N001-old.md")]);
+        git(
+            &other,
+            &["-c", "user.email=t@t", "-c", "user.name=T", "commit", "-qm", "retire project"],
+        );
+        git(&other, &["push", "-q"]);
+
+        let out = s.run(&[&["create", "--project", name][..], flags, &["first"]].concat());
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            text(&out.stderr),
+            format!(
+                "error: no project '{name}' under {} (has: proj widget); pass --project NAME, or --new-project to start it\n",
+                s.tasks().display()
+            )
+        );
+        assert!(!project.exists());
+        assert_eq!(s.subject(), "retire project");
+    }
 }
 
 #[test]
@@ -993,14 +1141,30 @@ fn a_refused_body_writes_nothing_and_takes_no_id() {
         s.refused(&["create", "-b", "a", "-F", "-", "both"]),
         "taskania: create takes at most one --body or --body-file"
     );
-    let err = s.refused(&["create", "-F", "../missing.md", "missing"]);
+    let err = s.refused(&["create", "--project", "nope", "-F", "../missing.md", "-p", "3"]);
     assert!(
         err.starts_with("error: cannot read ../missing.md: "),
         "{err}"
     );
-    let err = s.refused(&["create", "--project", "nope", "-b", "x", "t"]);
-    assert!(err.starts_with("error: tasks dir not found: "), "{err}");
-    assert_eq!(s.refused(&["create", "-b", "x"]), "error: title required");
+    assert_eq!(
+        s.refused(&["create", "--project", "nope", "-p", "3"]),
+        "error: priority must be a single letter A-Z"
+    );
+    assert_eq!(
+        s.refused(&["create", "--project", "nope", "-b", "x"]),
+        "error: title required"
+    );
+    assert_eq!(
+        s.refused(&["create", "--project", "nope", "!!!"]),
+        "error: title has no alphanumeric characters to slug"
+    );
+    assert_eq!(
+        s.refused(&["create", "--project", "nope", "-b", "x", "t"]),
+        format!(
+            "error: no project 'nope' under {} (has: proj widget); pass --project NAME, or --new-project to start it",
+            s.tasks().display()
+        )
+    );
     fs::write(s.root.join("binary"), [0xff, 0xfe]).unwrap();
     let err = s.refused(&["create", "-F", "../binary", "binary"]);
     assert!(err.starts_with("error: cannot read ../binary: "), "{err}");

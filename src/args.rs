@@ -14,7 +14,7 @@ Verbs:
   move           move a task by hand
   reprioritize   change a task's priority letter
   rename         change a task's slug
-  create         add a task to todo/, with or without a body
+  create         add a task to the cwd's project's todo/, with or without a body
   next-id        print a project's next free task id
   commit         commit and push everything changed in the tasks repo
   project        print the cwd's project
@@ -112,10 +112,11 @@ ID is the task's number alone, e.g. 42. Quote a multi-word title.",
         name: "create",
         project: true,
         help: "\
-Create a task in todo/, named by the title. Prints its project and filename.
-Usage: taskania create [--project NAME] [-p LETTER] [-b|--body TEXT | -F|--body-file FILE] TITLE...
--p sets the priority letter (default N). The cwd's project is made if it has no tasks yet;
-a --project one must exist.
+Create a task in todo/ of the cwd's project, named by the title. Prints its project and filename.
+Usage: taskania create [--project NAME] [--new-project] [-p LETTER] [-b|--body TEXT | -F|--body-file FILE] TITLE...
+The project is the one taskania project prints for the cwd; --project NAME files into
+another one from anywhere. Either must have tasks already: --new-project starts it instead.
+-p sets the priority letter (default N).
 The body comes from -b, or from FILE with -F (- for stdin). The task file is # TITLE,
 a blank line, then the body; a body opening with its own # heading goes in as is.
 Without a body, or with a blank one, the file is empty: a reminder task.",
@@ -169,7 +170,12 @@ pub enum Verb {
     Move { file: String, to: String },
     Reprioritize { task: String, letter: String },
     Rename { task: String, title: String },
-    Create { letter: String, title: String, body: Option<Body> },
+    Create {
+        letter: String,
+        title: String,
+        body: Option<Body>,
+        new_project: bool,
+    },
     NextId,
     Commit(String),
     Project,
@@ -231,6 +237,7 @@ fn parse_verb(spec: &Spec, args: &[String]) -> Result<Parsed, String> {
     let mut project = None;
     let mut list = ListArgs::default();
     let (mut force, mut letter, mut body) = (false, None, None);
+    let mut new_project = false;
     let mut positional = Vec::new();
     let mut it = args.iter().peekable();
     while let Some(arg) = it.next() {
@@ -261,6 +268,7 @@ fn parse_verb(spec: &Spec, args: &[String]) -> Result<Parsed, String> {
                 list.recent = Some(whole(&days).ok_or("--recent takes a whole-number day count")?);
             }
             ("done", "--force") => force = true,
+            ("create", "--new-project") => new_project = true,
             ("create", "-p") => letter = Some(value(&mut it, arg)?),
             ("create", p) if p.starts_with("-p") => letter = Some(p[2..].to_string()),
             ("create", "-b" | "--body") => set_body(&mut body, Body::Text(value(&mut it, arg)?))?,
@@ -305,6 +313,7 @@ fn parse_verb(spec: &Spec, args: &[String]) -> Result<Parsed, String> {
                 letter: letter.unwrap_or_else(|| "N".into()),
                 title: title.join(" "),
                 body,
+                new_project,
             }
         }
         "next-id" => Verb::NextId,
@@ -476,6 +485,7 @@ mod tests {
             letter: letter.into(),
             title: title.into(),
             body: None,
+            new_project: false,
         };
         assert_eq!(
             verb(&["create", "fix", "the", "thing"]).1,
@@ -488,6 +498,28 @@ mod tests {
             create("N", "-5 degrees")
         );
         assert_eq!(verb(&["create"]).1, create("N", ""));
+    }
+
+    #[test]
+    fn only_create_takes_the_new_project_flag() {
+        assert_eq!(
+            verb(&["create", "--project", "p", "x", "--new-project"]),
+            (
+                Some("p".into()),
+                Verb::Create {
+                    letter: "N".into(),
+                    title: "x".into(),
+                    body: None,
+                    new_project: true,
+                }
+            )
+        );
+        for spec in SPECS.iter().filter(|spec| spec.name != "create") {
+            assert_eq!(
+                run(&[spec.name, "--new-project"]),
+                Err(format!("{}: unexpected argument: --new-project", spec.name))
+            );
+        }
     }
 
     #[test]

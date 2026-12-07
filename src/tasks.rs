@@ -369,17 +369,27 @@ impl Tasks {
         if slug.is_empty() {
             return Err("error: title has no alphanumeric characters to slug".into());
         }
-        let dir = if make {
-            self.root.join(project)
-        } else {
-            self.project_dir(project)?
-        };
+        let is_dir_name = Path::new(project)
+            .file_name()
+            .is_some_and(|name| name == project);
+        let can_make = make && is_dir_name && !project.starts_with('.');
+        let dir = self.root.join(project);
+        if !(can_make || is_dir_name && dir.is_dir()) {
+            return Err(self.create_project_refusal(project, make));
+        }
+        let tasks = self.clone();
         let project = project.to_string();
         let body = match body.trim() {
             "" => String::new(),
             body => format!("{body}\n"),
         };
         Ok(Box::new(move || {
+            // Pulling may remove the project's directory.
+            if can_make {
+                fs::create_dir_all(&dir).map_err(io_error)?;
+            } else if !dir.is_dir() {
+                return Err(tasks.create_project_refusal(&project, false));
+            }
             for s in Status::ALL {
                 fs::create_dir_all(dir.join(s.dir())).map_err(io_error)?;
             }
@@ -390,6 +400,31 @@ impl Tasks {
                 format!("--- Created: {project}/{file} ---\n")
             }))
         }))
+    }
+
+    fn create_project_refusal(&self, project: &str, make: bool) -> String {
+        if make {
+            return format!("error: not a project name: '{project}'");
+        }
+        let mut projects: Vec<String> = fs::read_dir(&self.root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                (!name.starts_with('.') && entry.path().is_dir()).then_some(name)
+            })
+            .collect();
+        projects.sort();
+        let available = if projects.is_empty() {
+            String::new()
+        } else {
+            format!(" (has: {})", projects.join(" "))
+        };
+        format!(
+            "error: no project '{project}' under {}{available}; pass --project NAME, or --new-project to start it",
+            self.root.display()
+        )
     }
 
     /// The project's next free id, three digits.
@@ -766,6 +801,7 @@ mod tests {
         let t = Tasks::new(r.root());
         let batch = vec![
             t.create("proj", false, "1", "one", ""),
+            t.create("nope", false, "N", "one", ""),
             t.move_task("proj", "N001-x", "active"),
             t.claim("nope", "N001-x"),
         ];
@@ -774,6 +810,10 @@ mod tests {
             results,
             vec![
                 Err("error: priority must be a single letter A-Z".into()),
+                Err(format!(
+                    "error: no project 'nope' under {} (has: proj); pass --project NAME, or --new-project to start it",
+                    r.root().display()
+                )),
                 Err("error: active/ is a claim, made by taskania claim".into()),
                 Err(format!(
                     "error: tasks dir not found: {}",

@@ -29,7 +29,7 @@ taskania done [--force] FILE      active -> done; --force from any status
 taskania move FILE STATUS         by hand: into todo, planned, done or canceled; into stale only from active
 taskania reprioritize FILE|ID LETTER
 taskania rename FILE|ID TITLE      set an open task's filename slug
-taskania create [-p LETTER] [-b|--body TEXT | -F|--body-file FILE] TITLE...
+taskania create [--new-project] [-p LETTER] [-b|--body TEXT | -F|--body-file FILE] TITLE...
 taskania next-id
 taskania commit MESSAGE           commit and push everything changed in the tasks repo
 taskania project                  print the current directory's project
@@ -37,7 +37,7 @@ taskania project                  print the current directory's project
 
 `FILE` is a task's filename, with or without `.md`. Every verb but `commit` and `project` acts on the current directory's project, or on the one named by `--project NAME`. `taskania VERB --help` explains each.
 
-The `create` verb files a task in `todo/`: `# TITLE`, a blank line, then the body from `--body` or `--body-file` (`-` for stdin). A body with its own `#` heading goes in as is; with no body, or a blank one, the file is empty.
+The `create` verb files a task in `todo/` of the current directory's project, or of the project named by `--project NAME`. A project with no tasks yet requires `--new-project`. The file contains `# TITLE`, a blank line, then the body from `--body` or `--body-file` (`-` for stdin). A body with its own `#` heading goes in as is. With no body, or a blank one, the file is empty.
 
 The current directory's project is named by a `.find-project.conf` in it or its nearest ancestor (a `project = NAME` line, or a bare name). Otherwise it is the git checkout's directory name with any lab suffix (`-hlab-…`, `-dlab-…`, `-clab-…`, `-hwt<N>…`, `-dwt…`, `-cwt…`) stripped, looked up in `$TASKANIA_PROJECTS_CONF` (default `$XDG_CONFIG_HOME/taskania/projects.conf`, `~/.config` when unset; lines `name = project`), else lowercased.
 

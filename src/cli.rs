@@ -10,8 +10,15 @@ use crate::tasks::Tasks;
 
 pub fn run(ctx: &Ctx, project: Option<String>, verb: Verb) -> Result<String, String> {
     let tasks = ctx.tasks();
-    let explicit = project.is_some();
-    let project = || project.clone().map_or_else(|| ctx.cwd_project(), Ok);
+    let project = || {
+        project.clone().map_or_else(
+            || {
+                ctx.cwd_project()
+                    .map_err(|e| format!("{e}; pass --project NAME"))
+            },
+            Ok,
+        )
+    };
     let change = match verb {
         Verb::List(a) => return list(&tasks, &project()?, &a),
         Verb::NextId => return tasks.next_id(&project()?),
@@ -23,14 +30,18 @@ pub fn run(ctx: &Ctx, project: Option<String>, verb: Verb) -> Result<String, Str
         Verb::Move { file, to } => tasks.move_task(&project()?, &file, &to),
         Verb::Reprioritize { task, letter } => tasks.reprioritize(&project()?, &task, &letter),
         Verb::Rename { task, title } => tasks.rename(&project()?, &task, &title),
-        Verb::Create { letter, title, body } => {
+        Verb::Create {
+            letter,
+            title,
+            body,
+            new_project,
+        } => {
             let project = project()?;
             let body = match body {
                 Some(b) => with_heading(&title, &read_body(ctx, b)?),
                 None => String::new(),
             };
-            // A project named by hand must exist: a typo must not start a new one.
-            tasks.create(&project, !explicit, &letter, &title, &body)
+            tasks.create(&project, new_project, &letter, &title, &body)
         }
         Verb::Commit(message) => tasks.commit(&message),
     };
