@@ -51,7 +51,7 @@ Shows the current directory's project; `--with` adds a second project's list, ri
 
 | Key | Does |
 |-----|------|
-| `↑` `↓` | move the row cursor; the first press shows it |
+| `↑` `↓` | move the row cursor; the first press shows it, `↓` at the top of the list, `↑` at the bottom of the open queue |
 | `←` `→` | hop to the left or right column; the first press shows the cursor there |
 | `Esc` | hide the cursor (it also hides after a minute without a key) |
 | `Enter` | edit the task file in `$VISUAL` or `$EDITOR`, then commit it |

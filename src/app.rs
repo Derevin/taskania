@@ -615,10 +615,11 @@ impl App {
         }
     }
 
-    /// Up/Down. The first press reveals the cursor on the primary's first task.
+    /// First Down reveals the first task. First Up reveals the last open task,
+    /// or the first task if all are closed. Both start in the primary column.
     fn step(&mut self, down: bool) -> Vec<Effect> {
         let Some(c) = self.cursor.clone() else {
-            self.reveal(0);
+            self.reveal(0, !down);
             return vec![];
         };
         let rows = self.task_rows(c.col);
@@ -633,14 +634,29 @@ impl App {
         vec![]
     }
 
-    /// Show the cursor on a column's first task, else on the other column's.
-    fn reveal(&mut self, col: usize) {
+    /// Show the cursor on a column's first task, or with `from_bottom` its last
+    /// open task (first if all are closed); else on the other column's.
+    fn reveal(&mut self, col: usize, from_bottom: bool) {
         let order = [col, 1 - col.min(1)];
         for col in order {
-            if let Some(&row) = self.task_rows(col).first() {
-                self.cursor = Some(self.cursor_at(col, row));
-                return;
-            }
+            let rows = self.task_rows(col);
+            let Some(&first) = rows.first() else {
+                continue;
+            };
+            let row = if from_bottom {
+                rows.into_iter()
+                    .rfind(|&row| {
+                        self.columns[col].rows[row]
+                            .task
+                            .as_ref()
+                            .is_some_and(|task| !task.status.is_closed())
+                    })
+                    .unwrap_or(first)
+            } else {
+                first
+            };
+            self.cursor = Some(self.cursor_at(col, row));
+            return;
         }
     }
 
@@ -650,7 +666,7 @@ impl App {
     fn hop(&mut self, to: usize) -> Vec<Effect> {
         let to = to.min(self.columns.len() - 1);
         let Some(c) = self.cursor.clone() else {
-            self.reveal(to);
+            self.reveal(to, false);
             return vec![];
         };
         if c.col == to {
@@ -1173,10 +1189,40 @@ mod tests {
         let (mut a, _tmp) = app(false);
         assert_eq!(on(&a), None);
         key(&mut a, KeyCode::Up);
-        assert_eq!(on(&a), Some("0:H010".into()));
+        assert_eq!(on(&a), Some("0:N003".into()));
         key(&mut a, KeyCode::Esc);
         key(&mut a, KeyCode::Down);
         assert_eq!(on(&a), Some("0:H010".into()));
+    }
+
+    #[test]
+    fn the_first_up_lands_on_the_last_open_task_without_todo() {
+        let (mut a, tmp) = app(false);
+        fs::remove_dir_all(tmp.path().join("proj/todo")).unwrap();
+        put(tmp.path(), "proj", "planned", "N004-delta.md", "");
+        a.relist();
+
+        key(&mut a, KeyCode::Up);
+        assert_eq!(on(&a), Some("0:N004".into()));
+    }
+
+    #[test]
+    fn the_first_up_uses_the_second_column_only_if_the_primary_is_empty() {
+        let (mut a, tmp) = app(true);
+        let primary = tmp.path().join("proj");
+        fs::remove_dir_all(primary.join("active")).unwrap();
+        fs::remove_dir_all(primary.join("todo")).unwrap();
+        a.relist();
+
+        key(&mut a, KeyCode::Up);
+        assert_eq!(on(&a), Some("0:N050".into()));
+
+        key(&mut a, KeyCode::Esc);
+        fs::remove_dir_all(primary.join("done")).unwrap();
+        a.relist();
+
+        key(&mut a, KeyCode::Up);
+        assert_eq!(on(&a), Some("1:N008".into()));
     }
 
     #[test]
