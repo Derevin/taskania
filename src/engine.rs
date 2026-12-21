@@ -77,7 +77,7 @@ impl Engine {
                     letter,
                     title,
                     body,
-                } => t.create(project, false, &letter.to_string(), title, body),
+                } => t.create(project, false, &letter.to_string(), title, body, None),
                 Call::Reprioritize {
                     project,
                     file,

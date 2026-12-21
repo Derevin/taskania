@@ -349,7 +349,8 @@ impl Tasks {
     }
 
     /// A task in todo/, named by `title`. Prints its project and filename.
-    /// `make` creates the project when it has none yet.
+    /// `make` creates the project when it has none yet. An `origin` must name
+    /// an existing task once pulled, or nothing is written.
     pub fn create(
         &self,
         project: &str,
@@ -357,6 +358,7 @@ impl Tasks {
         letter: &str,
         title: &str,
         body: &str,
+        origin: Option<Origin>,
     ) -> Change {
         let letter = letter.to_uppercase();
         if !is_letter(&letter) {
@@ -369,12 +371,9 @@ impl Tasks {
         if slug.is_empty() {
             return Err("error: title has no alphanumeric characters to slug".into());
         }
-        let is_dir_name = Path::new(project)
-            .file_name()
-            .is_some_and(|name| name == project);
-        let can_make = make && is_dir_name && !project.starts_with('.');
+        let can_make = make && is_plain_name(project);
         let dir = self.root.join(project);
-        if !(can_make || is_dir_name && dir.is_dir()) {
+        if !(can_make || is_dir_name(project) && dir.is_dir()) {
             return Err(self.create_project_refusal(project, make));
         }
         let tasks = self.clone();
@@ -385,10 +384,11 @@ impl Tasks {
         };
         Ok(Box::new(move || {
             // Pulling may remove the project's directory.
-            if can_make {
-                fs::create_dir_all(&dir).map_err(io_error)?;
-            } else if !dir.is_dir() {
+            if !can_make && !dir.is_dir() {
                 return Err(tasks.create_project_refusal(&project, false));
+            }
+            if let Some(origin) = &origin {
+                origin.check_exists(&tasks.root)?;
             }
             for s in Status::ALL {
                 fs::create_dir_all(dir.join(s.dir())).map_err(io_error)?;
@@ -444,6 +444,66 @@ impl Tasks {
         }
         let message = message.to_string();
         Ok(Box::new(move || Ok(Applied::commit(message, String::new))))
+    }
+}
+
+/// The task whose work turned up a new one: `--from [PROJECT/]ID`.
+#[derive(Debug)]
+pub struct Origin {
+    project: String,
+    id: String,
+    /// What `Discovered-from:` names: the bare id within the new task's
+    /// project, `PROJECT/ID` across projects.
+    pub link: String,
+}
+
+impl Origin {
+    /// Read `value` for a task filed into `target`. A bare id names a task in
+    /// `target`.
+    pub fn parse(value: &str, target: &str) -> Result<Origin, String> {
+        let refusal =
+            || format!("error: --from takes [PROJECT/]ID, ID one to three digits: '{value}'");
+        let (project, id) = match value.split_once('/') {
+            Some((project, _)) if !is_plain_name(project) => return Err(refusal()),
+            Some((project, id)) => (project, id),
+            None => (target, value),
+        };
+        let id = bare_id(id).ok_or_else(refusal)?;
+        let link = if project == target {
+            id.clone()
+        } else {
+            format!("{project}/{id}")
+        };
+        Ok(Origin {
+            project: project.to_string(),
+            id,
+            link,
+        })
+    }
+
+    /// Exactly one task with the id, in any status of its project.
+    fn check_exists(&self, root: &Path) -> Result<(), String> {
+        let (project, id) = (&self.project, &self.id);
+        let dir = root.join(project);
+        if !dir.is_dir() {
+            return Err(format!(
+                "error: --from: no project '{project}' under {}",
+                root.display()
+            ));
+        }
+        let mut names: Vec<String> = task_names(&dir)
+            .filter(|n| n[1..4] == id[..])
+            .collect();
+        names.sort();
+        match &names[..] {
+            [] => Err(format!("error: --from: no task {id} in {project}")),
+            [_] => Ok(()),
+            _ => Err(format!(
+                "error: --from: {id} matches {} tasks in {project}: {}",
+                names.len(),
+                names.join(" ")
+            )),
+        }
     }
 }
 
@@ -533,6 +593,16 @@ fn is_task_name(name: &str) -> bool {
         && b[4] == b'-'
 }
 
+/// One directory under the root, not a path.
+fn is_dir_name(name: &str) -> bool {
+    Path::new(name).file_name().is_some_and(|n| n == name)
+}
+
+/// A name a project can be started under: a directory name, not hidden.
+fn is_plain_name(name: &str) -> bool {
+    is_dir_name(name) && !name.starts_with('.')
+}
+
 fn is_letter(s: &str) -> bool {
     s.len() == 1 && s.as_bytes()[0].is_ascii_uppercase()
 }
@@ -603,9 +673,9 @@ pub fn slugify(title: &str) -> String {
     slug.trim_end_matches('-').to_string()
 }
 
-/// One more than the highest id under any status, three digits.
-fn next_id(dir: &Path) -> String {
-    let max = Status::ALL
+/// Task filenames under every status of the project at `dir`.
+fn task_names(dir: &Path) -> impl Iterator<Item = String> + '_ {
+    Status::ALL
         .iter()
         .filter_map(|s| fs::read_dir(dir.join(s.dir())).ok())
         .flatten()
@@ -613,6 +683,11 @@ fn next_id(dir: &Path) -> String {
         .filter(|e| e.path().is_file())
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| n.ends_with(".md") && is_task_name(n))
+}
+
+/// One more than the highest id under any status, three digits.
+fn next_id(dir: &Path) -> String {
+    let max = task_names(dir)
         .filter_map(|n| n[1..4].parse::<u32>().ok())
         .max()
         .unwrap_or(0);
@@ -644,8 +719,8 @@ mod tests {
         let r = TasksRepo::new(&["proj"]);
         let t = Tasks::new(r.root());
         let batch = vec![
-            t.create("proj", false, "N", "one", "  Check its reading.  \n"),
-            t.create("proj", false, "N", "two", "  \t"),
+            t.create("proj", false, "N", "one", "  Check its reading.  \n", None),
+            t.create("proj", false, "N", "two", "  \t", None),
         ];
         let (results, _) = publish(&t, batch);
         assert!(results.iter().all(Result::is_ok), "{results:?}");
@@ -666,8 +741,8 @@ mod tests {
         r.count_pushes();
         let t = Tasks::new(r.root());
         let batch = vec![
-            t.create("proj", false, "N", "one", ""),
-            t.create("proj", false, "H", "two", ""),
+            t.create("proj", false, "N", "one", "", None),
+            t.create("proj", false, "H", "two", "", None),
         ];
         let (results, seen) = publish(&t, batch);
         assert_eq!(
@@ -688,7 +763,7 @@ mod tests {
     fn a_batch_of_one_counts_five_git_commands() {
         let r = TasksRepo::new(&["proj"]);
         let t = Tasks::new(r.root());
-        let (results, seen) = publish(&t, vec![t.create("proj", false, "N", "one", "")]);
+        let (results, seen) = publish(&t, vec![t.create("proj", false, "N", "one", "", None)]);
         assert_eq!(
             results,
             vec![Ok("--- Created: proj/N001-one.md ---\n".into())]
@@ -702,11 +777,11 @@ mod tests {
         r.count_pushes();
         let t = Tasks::new(r.root());
         let batch = vec![
-            t.create("proj", false, "N", "one", ""),
+            t.create("proj", false, "N", "one", "", None),
             t.move_task("proj", "N404-gone", "done"),
             t.commit("Edit: nothing"),
             t.reprioritize("proj", "1", "7"),
-            t.create("proj", false, "N", "two", ""),
+            t.create("proj", false, "N", "two", "", None),
         ];
         let (mut results, seen) = publish(&t, batch);
         let nothing = results[2].clone().unwrap_err();
@@ -748,10 +823,10 @@ mod tests {
         r.refuse_pushes();
         let t = Tasks::new(r.root());
         let batch = vec![
-            t.create("proj", false, "N", "one", ""),
+            t.create("proj", false, "N", "one", "", None),
             t.reprioritize("proj", "1", "N"),
-            t.create("proj", false, "N", "!!", ""),
-            t.create("proj", false, "N", "two", ""),
+            t.create("proj", false, "N", "!!", "", None),
+            t.create("proj", false, "N", "two", "", None),
         ];
         let (results, seen) = publish(&t, batch);
         let refused = results[0].clone().unwrap_err();
@@ -786,7 +861,7 @@ mod tests {
             &["remote", "set-url", "origin", &gone.to_string_lossy()],
         );
         let t = Tasks::new(r.root());
-        let (results, seen) = publish(&t, vec![t.create("proj", false, "N", "one", "")]);
+        let (results, seen) = publish(&t, vec![t.create("proj", false, "N", "one", "", None)]);
         assert!(results[0].is_err(), "{results:?}");
         assert_eq!(r.subjects(1), ["Add: one"]);
         // The failed first pull counts; the push after the failed final pull
@@ -800,8 +875,8 @@ mod tests {
         let head = r.subjects(1);
         let t = Tasks::new(r.root());
         let batch = vec![
-            t.create("proj", false, "1", "one", ""),
-            t.create("nope", false, "N", "one", ""),
+            t.create("proj", false, "1", "one", "", None),
+            t.create("nope", false, "N", "one", "", None),
             t.move_task("proj", "N001-x", "active"),
             t.claim("nope", "N001-x"),
         ];

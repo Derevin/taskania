@@ -113,13 +113,16 @@ ID is the task's number alone, e.g. 42. Quote a multi-word title.",
         project: true,
         help: "\
 Create a task in todo/ of the cwd's project, named by the title. Prints its project and filename.
-Usage: taskania create [--project NAME] [--new-project] [-p LETTER] [-b|--body TEXT | -F|--body-file FILE] TITLE...
+Usage: taskania create [--project NAME] [--new-project] [-p LETTER] [-b|--body TEXT | -F|--body-file FILE] [--from [PROJECT/]ID] TITLE...
 The project is the one taskania project prints for the cwd; --project NAME files into
 another one from anywhere. Either must have tasks already: --new-project starts it instead.
 -p sets the priority letter (default N).
 The body comes from -b, or from FILE with -F (- for stdin). The task file is # TITLE,
 a blank line, then the body; a body opening with its own # heading goes in as is.
-Without a body, or with a blank one, the file is empty: a reminder task.",
+--from names the task whose work turned this one up: ID in the same project, PROJECT/ID
+in another. That task must exist, in any status. A Discovered-from: [PROJECT/]ID line goes
+under the heading, below a Depends: line the body opens with; PROJECT/ only when it differs.
+Without --from, a missing or blank body leaves the file empty: a reminder task.",
     },
     Spec {
         name: "next-id",
@@ -175,6 +178,7 @@ pub enum Verb {
         title: String,
         body: Option<Body>,
         new_project: bool,
+        from: Option<String>,
     },
     NextId,
     Commit(String),
@@ -237,7 +241,7 @@ fn parse_verb(spec: &Spec, args: &[String]) -> Result<Parsed, String> {
     let mut project = None;
     let mut list = ListArgs::default();
     let (mut force, mut letter, mut body) = (false, None, None);
-    let mut new_project = false;
+    let (mut new_project, mut from) = (false, None);
     let mut positional = Vec::new();
     let mut it = args.iter().peekable();
     while let Some(arg) = it.next() {
@@ -277,6 +281,11 @@ fn parse_verb(spec: &Spec, args: &[String]) -> Result<Parsed, String> {
             }
             ("create", b) if b.starts_with("-b") => set_body(&mut body, Body::Text(b[2..].into()))?,
             ("create", f) if f.starts_with("-F") => set_body(&mut body, Body::File(f[2..].into()))?,
+            ("create", "--from") => {
+                if from.replace(value(&mut it, arg)?).is_some() {
+                    return Err("create takes at most one --from".into());
+                }
+            }
             _ => return Err(format!("{name}: unexpected argument: {arg}")),
         }
     }
@@ -314,6 +323,7 @@ fn parse_verb(spec: &Spec, args: &[String]) -> Result<Parsed, String> {
                 title: title.join(" "),
                 body,
                 new_project,
+                from,
             }
         }
         "next-id" => Verb::NextId,
@@ -486,6 +496,7 @@ mod tests {
             title: title.into(),
             body: None,
             new_project: false,
+            from: None,
         };
         assert_eq!(
             verb(&["create", "fix", "the", "thing"]).1,
@@ -511,6 +522,7 @@ mod tests {
                     title: "x".into(),
                     body: None,
                     new_project: true,
+                    from: None,
                 }
             )
         );
@@ -563,6 +575,52 @@ mod tests {
         assert_eq!(
             run(&["list", "-b", "x"]),
             Err("list: unexpected argument: -b".into())
+        );
+    }
+
+    #[test]
+    fn create_takes_one_from_and_leaves_its_value_unchecked() {
+        let from = |argv: &[&str]| match verb(argv).1 {
+            Verb::Create { title, from, .. } => (title, from),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            from(&["create", "--from", "92", "x", "y"]),
+            ("x y".into(), Some("92".into()))
+        );
+        assert_eq!(
+            from(&["create", "x", "--from", "widget/005"]).1,
+            Some("widget/005".into())
+        );
+        assert_eq!(
+            from(&["create", "--from", "bogus", "x"]).1,
+            Some("bogus".into())
+        );
+        assert_eq!(from(&["create", "x"]).1, None);
+        assert_eq!(
+            run(&["create", "--from", "1", "--from", "2", "x"]),
+            Err("create takes at most one --from".into())
+        );
+        assert_eq!(
+            run(&["create", "x", "--from"]),
+            Err("--from needs a value".into())
+        );
+        for spec in SPECS.iter().filter(|spec| spec.name != "create") {
+            assert_eq!(
+                run(&[spec.name, "--from", "1"]),
+                Err(format!("{}: unexpected argument: --from", spec.name))
+            );
+        }
+        let create = SPECS.iter().find(|spec| spec.name == "create").unwrap();
+        assert!(
+            create
+                .help
+                .lines()
+                .nth(1)
+                .unwrap()
+                .contains(" [--from [PROJECT/]ID] "),
+            "{}",
+            create.help
         );
     }
 

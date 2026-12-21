@@ -953,7 +953,10 @@ fn create_requires_an_opt_in_to_start_a_project() {
     assert!(tasks.join("nope/todo/N001-first.md").is_file());
     for project in ["fresh", "nope"] {
         for status in STATUSES {
-            assert!(tasks.join(project).join(status).is_dir(), "{project}/{status}");
+            assert!(
+                tasks.join(project).join(status).is_dir(),
+                "{project}/{status}"
+            );
         }
     }
 
@@ -1048,12 +1051,23 @@ fn create_does_not_restart_a_project_removed_by_the_pull() {
         fs::create_dir_all(project.join("todo")).unwrap();
         s.seed_in(name, "todo", "N001-old.md", "");
 
-        git(&s.root, &["clone", "-q", "-b", "main", "origin.git", "other"]);
+        git(
+            &s.root,
+            &["clone", "-q", "-b", "main", "origin.git", "other"],
+        );
         let other = s.root.join("other");
         git(&other, &["rm", "-q", &format!("{name}/todo/N001-old.md")]);
         git(
             &other,
-            &["-c", "user.email=t@t", "-c", "user.name=T", "commit", "-qm", "retire project"],
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=T",
+                "commit",
+                "-qm",
+                "retire project",
+            ],
         );
         git(&other, &["push", "-q"]);
 
@@ -1141,7 +1155,15 @@ fn a_refused_body_writes_nothing_and_takes_no_id() {
         s.refused(&["create", "-b", "a", "-F", "-", "both"]),
         "taskania: create takes at most one --body or --body-file"
     );
-    let err = s.refused(&["create", "--project", "nope", "-F", "../missing.md", "-p", "3"]);
+    let err = s.refused(&[
+        "create",
+        "--project",
+        "nope",
+        "-F",
+        "../missing.md",
+        "-p",
+        "3",
+    ]);
     assert!(
         err.starts_with("error: cannot read ../missing.md: "),
         "{err}"
@@ -1174,6 +1196,192 @@ fn a_refused_body_writes_nothing_and_takes_no_id() {
     );
     s.ok(&["create", "-b", "x", "after"]);
     assert!(s.at("todo", "N001-after.md"));
+}
+
+#[test]
+fn from_writes_the_provenance_line_under_the_heading() {
+    let s = Sandbox::new();
+    s.seed("done", "N092-origin.md", "");
+    s.ok(&["create", "--from", "092", "-b", "Body text.", "Title"]);
+    assert_eq!(
+        s.body("todo", "N093-title.md"),
+        "# Title\n\nDiscovered-from: 092\n\nBody text.\n"
+    );
+    assert!(s.pushed());
+
+    s.ok(&["create", "--from", "92", "Short id"]);
+    assert_eq!(
+        s.body("todo", "N094-short-id.md"),
+        "# Short id\n\nDiscovered-from: 092\n"
+    );
+    s.ok(&[
+        "create",
+        "-b",
+        "Depends: 003\n\nBody text.",
+        "--from",
+        "092",
+        "dep",
+    ]);
+    assert_eq!(
+        s.body("todo", "N095-dep.md"),
+        "# dep\n\nDepends: 003\nDiscovered-from: 092\n\nBody text.\n"
+    );
+    s.ok(&[
+        "create",
+        "-b",
+        "# Own\n\nDepends: 003\n\nText.",
+        "--from",
+        "092",
+        "own",
+    ]);
+    assert_eq!(
+        s.body("todo", "N096-own.md"),
+        "# Own\n\nDepends: 003\nDiscovered-from: 092\n\nText.\n"
+    );
+    s.ok(&[
+        "create",
+        "-b",
+        "# Own\nText.\nMore.",
+        "--from",
+        "092",
+        "tight",
+    ]);
+    assert_eq!(
+        s.body("todo", "N097-tight.md"),
+        "# Own\n\nDiscovered-from: 092\n\nText.\nMore.\n"
+    );
+    s.ok(&[
+        "create",
+        "-b",
+        "Depends: 003\nText.",
+        "--from",
+        "092",
+        "dep tight",
+    ]);
+    assert_eq!(
+        s.body("todo", "N098-dep-tight.md"),
+        "# dep tight\n\nDepends: 003\nDiscovered-from: 092\n\nText.\n"
+    );
+    s.ok(&["create", "-b", "# Own", "--from", "092", "heading only"]);
+    assert_eq!(
+        s.body("todo", "N099-heading-only.md"),
+        "# Own\n\nDiscovered-from: 092\n"
+    );
+    s.ok(&["create", "-b", " \n", "--from", "092", "blank"]);
+    assert_eq!(
+        s.body("todo", "N100-blank.md"),
+        "# blank\n\nDiscovered-from: 092\n"
+    );
+    s.ok_piped(
+        &["create", "-F", "-", "--from", "092", "piped"],
+        "From stdin.\n",
+    );
+    assert_eq!(
+        s.body("todo", "N101-piped.md"),
+        "# piped\n\nDiscovered-from: 092\n\nFrom stdin.\n"
+    );
+}
+
+#[test]
+fn from_names_a_task_in_another_project_by_its_project() {
+    let s = Sandbox::new();
+    s.seed_in("proj", "canceled", "U005-origin.md", "");
+    s.seed("todo", "N001-x.md", "");
+    s.ok(&["create", "--from", "proj/005", "here"]);
+    assert_eq!(
+        s.body("todo", "N002-here.md"),
+        "# here\n\nDiscovered-from: proj/005\n"
+    );
+    s.ok(&[
+        "create",
+        "--project",
+        "proj",
+        "--from",
+        "widget/001",
+        "there",
+    ]);
+    assert_eq!(
+        fs::read_to_string(s.tasks().join("proj/todo/N006-there.md")).unwrap(),
+        "# there\n\nDiscovered-from: widget/001\n"
+    );
+    // Qualified with the target project itself, the line keeps the bare id.
+    s.ok(&["create", "--from", "widget/1", "self"]);
+    assert_eq!(
+        s.body("todo", "N003-self.md"),
+        "# self\n\nDiscovered-from: 001\n"
+    );
+}
+
+#[test]
+fn a_refused_from_writes_nothing_and_takes_no_id() {
+    let s = Sandbox::new();
+    s.seed("todo", "N007-origin.md", "");
+    s.seed("done", "N008-twin.md", "");
+    s.seed("canceled", "N008-twin-again.md", "");
+    fs::create_dir_all(s.tasks().join(".hidden/todo")).unwrap();
+    s.seed_in(".hidden", "todo", "N005-x.md", "");
+    let todo = fs::read_dir(s.tasks().join("widget/todo")).unwrap().count();
+    for bad in [
+        "",
+        "x",
+        "1234",
+        "N007",
+        "-1",
+        "/005",
+        "proj/",
+        "../x/005",
+        "a/b/005",
+        ".hidden/005",
+        "./005",
+    ] {
+        assert_eq!(
+            s.refused(&["create", "--from", bad, "t"]),
+            format!("error: --from takes [PROJECT/]ID, ID one to three digits: '{bad}'")
+        );
+    }
+    assert_eq!(
+        s.refused(&["create", "--from", "042", "t"]),
+        "error: --from: no task 042 in widget"
+    );
+    assert_eq!(
+        s.refused(&["create", "--from", "proj/7", "t"]),
+        "error: --from: no task 007 in proj"
+    );
+    assert_eq!(
+        s.refused(&["create", "--from", "nope/7", "t"]),
+        format!(
+            "error: --from: no project 'nope' under {}",
+            s.tasks().display()
+        )
+    );
+    assert_eq!(
+        s.refused(&["create", "--from", "8", "t"]),
+        "error: --from: 008 matches 2 tasks in widget: N008-twin-again.md N008-twin.md"
+    );
+    assert_eq!(
+        s.refused(&["create", "--from", "7", "--from", "7", "t"]),
+        "taskania: create takes at most one --from"
+    );
+    // A new project holds no origin, and is not started for a missing one.
+    assert_eq!(
+        s.refused(&[
+            "create",
+            "--project",
+            "fresh",
+            "--new-project",
+            "--from",
+            "7",
+            "t"
+        ]),
+        "error: --from: no project 'fresh' under ".to_string() + &s.tasks().display().to_string()
+    );
+    assert!(!s.tasks().join("fresh").exists());
+    assert_eq!(
+        fs::read_dir(s.tasks().join("widget/todo")).unwrap().count(),
+        todo
+    );
+    s.ok(&["create", "--from", "7", "after"]);
+    assert!(s.at("todo", "N009-after.md"));
 }
 
 #[test]
@@ -1225,5 +1433,29 @@ fn a_change_pulls_what_another_clone_pushed() {
 
     s.ok(&["move", "N001-remote", "done"]);
     assert!(s.at("done", "N001-remote.md"));
+    assert!(s.pushed());
+}
+
+#[test]
+fn from_finds_an_origin_that_arrives_with_the_pull() {
+    let s = Sandbox::new();
+    let other = s.root.join("other");
+    git(
+        &s.root,
+        &["clone", "-q", "-b", "main", "origin.git", "other"],
+    );
+    git(&other, &["config", "user.email", "o@o"]);
+    git(&other, &["config", "user.name", "O"]);
+    fs::create_dir_all(other.join("widget/done")).unwrap();
+    fs::write(other.join("widget/done/N005-remote.md"), "").unwrap();
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-qm", "remote"]);
+    git(&other, &["push", "-q"]);
+
+    s.ok(&["create", "--from", "5", "found"]);
+    assert_eq!(
+        s.body("todo", "N006-found.md"),
+        "# found\n\nDiscovered-from: 005\n"
+    );
     assert!(s.pushed());
 }

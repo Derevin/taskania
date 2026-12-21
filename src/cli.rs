@@ -6,7 +6,7 @@ use std::io;
 use crate::Ctx;
 use crate::args::{Body, ListArgs, Verb};
 use crate::listing::{self, Spec, Status};
-use crate::tasks::Tasks;
+use crate::tasks::{Origin, Tasks};
 
 pub fn run(ctx: &Ctx, project: Option<String>, verb: Verb) -> Result<String, String> {
     let tasks = ctx.tasks();
@@ -35,13 +35,17 @@ pub fn run(ctx: &Ctx, project: Option<String>, verb: Verb) -> Result<String, Str
             title,
             body,
             new_project,
+            from,
         } => {
             let project = project()?;
+            let origin = from.map(|f| Origin::parse(&f, &project)).transpose()?;
             let body = match body {
-                Some(b) => with_heading(&title, &read_body(ctx, b)?),
+                Some(b) => read_body(ctx, b)?,
                 None => String::new(),
             };
-            tasks.create(&project, new_project, &letter, &title, &body)
+            let link = origin.as_ref().map(|o| o.link.as_str());
+            let body = with_heading(&title, &body, link);
+            tasks.create(&project, new_project, &letter, &title, &body, origin)
         }
         Verb::Commit(message) => tasks.commit(&message),
     };
@@ -59,15 +63,40 @@ fn read_body(ctx: &Ctx, body: Body) -> Result<String, String> {
     }
 }
 
-/// `# TITLE` above the body, unless the body brings its own; a blank body
-/// stays blank, for a reminder task.
-fn with_heading(title: &str, body: &str) -> String {
+/// `# TITLE` above the body, unless the body brings its own; without a `link`
+/// a blank body stays blank, for a reminder task. A `link` goes in the header
+/// block under the heading as `Discovered-from:`, below a `Depends:` line the
+/// body opens with.
+fn with_heading(title: &str, body: &str, link: Option<&str>) -> String {
     let body = body.trim();
-    if body.is_empty() || body.starts_with("# ") {
-        body.to_string()
+    let own = body.starts_with("# ");
+    let Some(link) = link else {
+        return if body.is_empty() || own {
+            body.to_string()
+        } else {
+            format!("# {}\n\n{body}", title.trim())
+        };
+    };
+    let (heading, rest) = if own {
+        let (heading, rest) = body.split_once('\n').unwrap_or((body, ""));
+        (heading.to_string(), rest)
     } else {
-        format!("# {}\n\n{body}", title.trim())
+        (format!("# {}", title.trim()), body)
+    };
+    let blank = |line: &&str| line.trim().is_empty();
+    let mut lines = rest.lines().skip_while(blank).peekable();
+    let provenance = format!("Discovered-from: {link}");
+    let header = match lines.next_if(|line| line.starts_with("Depends:")) {
+        Some(depends) => format!("{depends}\n{provenance}"),
+        None => provenance,
+    };
+    let rest: Vec<&str> = lines.skip_while(blank).collect();
+    let mut out = format!("{heading}\n\n{header}");
+    if !rest.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&rest.join("\n"));
     }
+    out
 }
 
 fn list(tasks: &Tasks, project: &str, a: &ListArgs) -> Result<String, String> {
