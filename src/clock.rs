@@ -123,6 +123,7 @@ fn local_date(secs: i64) -> Option<Date> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{TODAY, check};
 
     fn date(year: i64, month: u32, day: u32) -> Date {
         Date { year, month, day }
@@ -139,18 +140,24 @@ mod tests {
 
     #[test]
     fn days_back_cross_months_and_years() {
-        assert_eq!(date(2026, 11, 16).minus_days(7), date(2026, 11, 9));
-        assert_eq!(date(2026, 3, 2).minus_days(2), date(2026, 2, 28));
-        assert_eq!(date(2024, 3, 1).minus_days(1), date(2024, 2, 29));
-        assert_eq!(date(2027, 1, 3).minus_days(7), date(2026, 12, 27));
+        let cases = [
+            ((TODAY, 7), date(2026, 11, 9)),
+            ((date(2026, 3, 2), 2), date(2026, 2, 28)),
+            ((date(2024, 3, 1), 1), date(2024, 2, 29)),
+            ((date(2027, 1, 3), 7), date(2026, 12, 27)),
+        ];
+        check(cases, |&(from, days)| from.minus_days(days));
     }
 
     #[test]
     fn the_marker_is_a_two_letter_weekday_and_day_month() {
-        assert_eq!(date(2026, 11, 16).marker(), "Mo 16-11");
-        assert_eq!(date(2026, 11, 9).marker(), "Mo 09-11");
-        assert_eq!(date(2026, 11, 15).marker(), "Su 15-11");
-        assert_eq!(date(1970, 1, 1).marker(), "Th 01-01");
+        let cases = [
+            (TODAY, "Mo 16-11"),
+            (date(2026, 11, 9), "Mo 09-11"),
+            (date(2026, 11, 15), "Su 15-11"),
+            (date(1970, 1, 1), "Th 01-01"),
+        ];
+        check(cases, |day| day.marker());
         assert_eq!(date(2026, 1, 2).dd_mm(), "02-01");
     }
 

@@ -134,21 +134,25 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{TasksRepo, TempDir, write_script};
+    use crate::testutil::{TasksRepo, TempDir, create, write_script};
     use std::fs;
+
+    fn move_x(to: Status) -> Call {
+        Call::Move {
+            project: "proj".into(),
+            file: "N001-x.md".into(),
+            to,
+        }
+    }
 
     #[test]
     fn each_change_lands_in_its_project_and_is_pushed() {
         let r = TasksRepo::new(&["proj", "widget"]);
         r.seed("proj", "todo", "N001-x.md", "# X\n");
         r.seed("widget", "todo", "N002-y.md", "");
-        let e = Engine::new(Tasks::new(r.root()));
+        let e = r.engine();
         let calls = [
-            Call::Move {
-                project: "proj".into(),
-                file: "N001-x.md".into(),
-                to: Status::Done,
-            },
+            move_x(Status::Done),
             Call::Reprioritize {
                 project: "widget".into(),
                 file: "N002-y.md".into(),
@@ -159,34 +163,28 @@ mod tests {
                 file: "H002-y.md".into(),
                 title: "New Y".into(),
             },
-            Call::Create {
-                project: "widget".into(),
-                letter: 'U',
-                title: "fix the sensor".into(),
-                body: "Check its reading".into(),
-            },
+            create("widget", 'U', "fix the sensor", "Check its reading"),
+        ];
+        let said = [
+            "Moved: proj/N001-x.md todo -> done",
+            "widget/N002-y.md -> H002-y.md (todo)",
+            "widget/H002-y.md -> H002-new-y.md (todo)",
+            "Created: widget/U003-fix-the-sensor.md",
         ];
         assert_eq!(
             e.run(&calls, &|_| {}),
-            vec![
-                Ok("--- Moved: proj/N001-x.md todo -> done ---\n".into()),
-                Ok("--- widget/N002-y.md -> H002-y.md (todo) ---\n".into()),
-                Ok("--- widget/H002-y.md -> H002-new-y.md (todo) ---\n".into()),
-                Ok("--- Created: widget/U003-fix-the-sensor.md ---\n".into()),
-            ]
+            said.map(|line| Ok(format!("--- {line} ---\n")))
         );
         assert!(r.at("proj", "done", "N001-x.md"));
         assert!(r.at("widget", "todo", "H002-new-y.md"));
-        assert_eq!(
-            fs::read_to_string(r.root().join("widget/todo/U003-fix-the-sensor.md")).unwrap(),
-            "Check its reading\n"
-        );
+        let body = r.read("widget/todo/U003-fix-the-sensor.md");
+        assert_eq!(body, "Check its reading\n");
 
         fs::write(r.root().join("proj/done/N001-x.md"), "# X, edited\n").unwrap();
         let commit = Call::Commit {
             message: "Edit: x".into(),
         };
-        assert_eq!(e.run([&commit], &|_| {}), vec![Ok(String::new())]);
+        assert_eq!(e.run([&commit], &|_| {}), [Ok(String::new())]);
         assert_eq!(r.subject(), "Edit: x");
         assert!(r.pushed());
     }
@@ -195,20 +193,16 @@ mod tests {
     fn a_failed_change_returns_its_last_line() {
         let r = TasksRepo::new(&["proj"]);
         r.seed("proj", "todo", "N001-x.md", "");
-        let e = Engine::new(Tasks::new(r.root()));
-        let stale = Call::Move {
-            project: "proj".into(),
-            file: "N001-x.md".into(),
-            to: Status::Stale,
-        };
         let nothing = Call::Commit {
             message: "m".into(),
         };
+        let calls = [move_x(Status::Stale), nothing, move_x(Status::Planned)];
         assert_eq!(
-            e.run([&stale, &nothing], &|_| {}),
-            vec![
+            r.engine().run(&calls, &|_| {}),
+            [
                 Err("error: only an active task goes stale (N001-x.md is in todo/)".into()),
                 Err("nothing to commit, working tree clean".into()),
+                Ok("--- Moved: proj/N001-x.md todo -> planned ---\n".into()),
             ]
         );
     }
@@ -245,11 +239,8 @@ mod tests {
         let file = tmp.path().join("N001 x.md");
         let path = format!("{}:/usr/bin:/bin", tmp.path().display());
         let e = Engine::with_path(Tasks::new(tmp.path().into()), path);
-        let status = e.edit("myedit --wait", &file).unwrap();
-        assert!(status.success());
-        assert_eq!(
-            fs::read_to_string(&log).unwrap(),
-            format!("--wait\n{}\n", file.display())
-        );
+        assert!(e.edit("myedit --wait", &file).unwrap().success());
+        let got = fs::read_to_string(&log).unwrap();
+        assert_eq!(got, format!("--wait\n{}\n", file.display()));
     }
 }

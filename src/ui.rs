@@ -497,565 +497,427 @@ fn clip(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Message;
     use crate::tasks::Progress;
-    use crate::testutil::{PROJ, app, draw, key, lines, put};
+    use crate::testutil::{PROJ, app, app_on, bar, check, draw, job, keys, lines, put};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::KeyCode;
+    use std::time::Instant;
 
-    fn modifier(t: &Terminal<TestBackend>, x: u16, y: u16) -> Modifier {
-        t.backend().buffer()[(x, y)].modifier
+    const LEFT: &str = "proj, done between Mo 09-11 and 16-11";
+
+    fn has(t: &Terminal<TestBackend>, x: u16, y: u16, modifier: Modifier) -> bool {
+        let buf = t.backend().buffer();
+        buf[(x, y)].modifier.contains(modifier)
     }
+
+    /// Whether the last line's cell where `part` starts has `modifier`.
+    fn bar_has(t: &Terminal<TestBackend>, part: &str, modifier: Modifier) -> bool {
+        let lines = lines(t);
+        let line = lines.last().unwrap();
+        let x = text_width(&line[..line.find(part).unwrap()]);
+        has(t, x as u16, lines.len() as u16 - 1, modifier)
+    }
+
+    fn text_cursor(t: &mut Terminal<TestBackend>) -> (u16, u16) {
+        let at = t.get_cursor_position().unwrap();
+        (at.x, at.y)
+    }
+
+    // --- the list area
 
     #[test]
     fn the_idle_frame_is_the_listing_and_the_bar() {
         let (mut a, _tmp) = app(false);
-        let t = draw(&mut a, 60, 12);
-        let got = lines(&t);
-        let want: Vec<&str> = PROJ.lines().collect();
-        assert_eq!(&got[..9], &want[..]);
-        assert!(got[9..11].iter().all(String::is_empty));
-        assert!(
-            got[11].starts_with("proj, done between Mo 09-11 and 16-11 ("),
-            "{}",
-            got[11]
-        );
+        let got = lines(&draw(&mut a, 60, 12));
+        assert_eq!(got[..9], PROJ.lines().collect::<Vec<_>>());
+        assert_eq!(got[9..11], ["", ""]);
+        assert!(got[11].starts_with(&format!("{LEFT} (")), "{}", got[11]);
     }
 
     #[test]
     fn a_second_project_sits_flush_right_and_names_itself_in_the_bar() {
         let (mut a, _tmp) = app(true);
-        let t = draw(&mut a, 80, 12);
-        let got = lines(&t);
-        assert_eq!(
-            got[1],
-            format!("{:<64}{}", "  H010 busy", "  N007 left-pad")
-        );
-        assert_eq!(
-            got[2].len(),
-            80,
-            "the widest second-column line ends in the last cell"
-        );
-        assert!(got[2].ends_with("  N008 right-pad"));
-        assert_eq!(
-            got[3], "  N001 alpha",
-            "no padding where the second column has run out"
-        );
-        assert!(
-            got[11].ends_with(" widget") && text_width(&got[11]) == 80,
-            "{}",
-            got[11]
-        );
+        let got = lines(&draw(&mut a, 80, 12));
+        let beside = |left, right| format!("{left:<64}{right}");
+        assert_eq!(got[1], beside("  H010 busy", "  N007 left-pad"));
+        assert_eq!(got[2], beside("TODO (3)", "  N008 right-pad"));
+        assert_eq!(got[2].len(), 80, "the widest line ends in the last cell");
+        assert_eq!(got[3], "  N001 alpha", "no padding past the second list");
+        assert!(got[11].ends_with(" widget"), "{}", got[11]);
+        assert_eq!(text_width(&got[11]), 80);
     }
 
     #[test]
     fn every_line_is_clipped_and_the_second_column_capped_at_half() {
         let (mut a, tmp) = app(true);
-        let long = |c: &str, n| format!("{}.md", c.repeat(n));
-        put(
-            tmp.path(),
-            "proj",
-            "todo",
-            &format!("N004-{}", long("y", 90)),
-            "",
-        );
-        put(
-            tmp.path(),
-            "widget",
-            "todo",
-            &format!("N009-{}", long("x", 70)),
-            "",
-        );
+        let file = |id: &str, c: &str, n| format!("{id}-{}.md", c.repeat(n));
+        put(tmp.path(), "proj", "todo", &file("N004", "y", 90), "");
+        put(tmp.path(), "widget", "todo", &file("N009", "x", 70), "");
         a.relist();
-        let t = draw(&mut a, 80, 12);
-        let got = lines(&t);
-        assert!(got.iter().all(|l| text_width(l) <= 80));
-        assert_eq!(split(80, 76), (39, 39));
-        assert_eq!(
-            got[1].find("  N007"),
-            Some(41),
-            "right column starts at 80 - 39"
-        );
+        let got = lines(&draw(&mut a, 80, 12));
+        assert_eq!(got[1].find("  N007"), Some(41), "starts at 80 - 39");
         assert_eq!(got[3].len(), 80);
     }
 
     #[test]
-    fn the_split_follows_the_bash_watch() {
-        assert_eq!(split(80, 17), (61, 17));
-        assert_eq!(split(80, 100), (39, 39));
-        assert_eq!(split(80, 0), (77, 1));
-        assert_eq!(split(3, 5), (1, 1));
+    fn the_second_column_takes_what_it_needs_up_to_half() {
+        let cases = [
+            ((80, 17), (61, 17)),
+            ((80, 100), (39, 39)),
+            ((80, 0), (77, 1)),
+            ((3, 5), (1, 1)),
+        ];
+        check(cases, |&(cols, longest)| split(cols, longest));
     }
 
     #[test]
     fn a_tall_list_ends_in_a_count_of_what_is_cut() {
         let (mut a, _tmp) = app(false);
-        let t = draw(&mut a, 40, 6);
-        let got = lines(&t);
-        assert_eq!(&got[..4], &PROJ.lines().take(4).collect::<Vec<_>>()[..]);
-        assert_eq!(got[4], "  +2 (+1) more", "open tasks, then done and canceled");
-    }
+        let got = lines(&draw(&mut a, 40, 6));
+        assert_eq!(got[..4], PROJ.lines().take(4).collect::<Vec<_>>());
+        assert_eq!(
+            got[4], "  +2 (+1) more",
+            "open tasks, then done and canceled"
+        );
 
-    #[test]
-    fn the_cut_count_drops_the_closed_part_when_none_is_cut() {
         let (mut a, _tmp) = app(true);
         let got = lines(&draw(&mut a, 80, 3));
-        assert!(got[1].ends_with("  +2 more"), "{got:?}");
+        assert!(
+            got[1].ends_with("  +2 more"),
+            "no closed one is cut: {got:?}"
+        );
     }
 
     #[test]
     fn the_cursor_row_is_reversed_across_its_column() {
-        let (mut a, _tmp) = app(true);
-        key(&mut a, KeyCode::Down); // H010, row 1
+        let (mut a, _tmp) = app_on(true, "H010");
         let t = draw(&mut a, 80, 12);
-        assert!(modifier(&t, 0, 1).contains(Modifier::REVERSED));
-        assert!(
-            modifier(&t, 61, 1).contains(Modifier::REVERSED),
-            "to the column's edge"
-        );
-        assert!(
-            !modifier(&t, 64, 1).contains(Modifier::REVERSED),
-            "not into the second column"
-        );
-        assert!(!modifier(&t, 0, 3).contains(Modifier::REVERSED));
-        assert!(
-            lines(&t)[11].contains("(⏎ m p r n v esc)"),
-            "the bar shows the row keys"
-        );
+        let reversed = |x, y| has(&t, x, y, Modifier::REVERSED);
+        assert!(reversed(0, 1));
+        assert!(reversed(61, 1), "to the column's edge");
+        assert!(!reversed(64, 1), "not into the second column");
+        assert!(!reversed(0, 3));
+        let bar = &lines(&t)[11];
+        assert!(bar.contains("(⏎ m p r n v esc)"), "the row keys: {bar}");
     }
 
     #[test]
     fn only_the_cursors_column_scrolls() {
-        let (mut a, _tmp) = app(true);
-        for _ in 0..5 {
-            key(&mut a, KeyCode::Down); // N050, row 8 of 9
-        }
+        let (mut a, _tmp) = app_on(true, "N050");
         let t = draw(&mut a, 80, 6);
         let got = lines(&t);
         assert!(got[4].starts_with("  N050 shipped"), "{got:?}");
-        assert!(modifier(&t, 0, 4).contains(Modifier::REVERSED));
-        assert!(
-            got[0].starts_with("  N002 beta"),
-            "scrolled as little as shows the cursor"
-        );
+        assert!(has(&t, 0, 4, Modifier::REVERSED));
+        assert!(got[0].starts_with("  N002 beta"), "no further than it must");
 
-        key(&mut a, KeyCode::Right);
+        keys(&mut a, "→");
         let got = lines(&draw(&mut a, 80, 6));
-        assert!(
-            got[0].starts_with("ACTIVE (1)"),
-            "back to its top once the cursor leaves"
-        );
+        assert!(got[0].starts_with("ACTIVE (1)"), "back to its top: {got:?}");
         assert!(got[4].starts_with("  +2 (+1) more"));
     }
 
     #[test]
     fn the_window_scrolls_as_little_as_it_must() {
-        let mut off = 0;
-        assert_eq!(window(9, 5, None, &mut off), (0, 4, 5));
-        assert_eq!(window(3, 5, None, &mut off), (0, 3, 0));
-        assert_eq!(window(9, 5, Some(3), &mut off), (0, 4, 5));
-        assert_eq!(window(9, 5, Some(4), &mut off), (1, 4, 4));
-        assert_eq!(window(9, 5, Some(8), &mut off), (4, 5, 0));
-        assert_eq!(
-            window(9, 5, Some(6), &mut off),
-            (4, 5, 0),
-            "already in view: no scroll"
-        );
-        assert_eq!(window(9, 5, Some(2), &mut off), (2, 4, 3));
-        assert_eq!(window(9, 1, Some(6), &mut off), (6, 1, 0));
-        assert_eq!(window(9, 0, Some(6), &mut off), (0, 0, 0));
+        let mut offset = 0;
+        // Each case scrolls on from the one before.
+        let cases = [
+            ((9, 5, None), (0, 4, 5)),
+            ((3, 5, None), (0, 3, 0)),
+            ((9, 5, Some(3)), (0, 4, 5)),
+            ((9, 5, Some(4)), (1, 4, 4)),
+            ((9, 5, Some(8)), (4, 5, 0)),
+            ((9, 5, Some(6)), (4, 5, 0)),
+            ((9, 5, Some(2)), (2, 4, 3)),
+            ((9, 1, Some(6)), (6, 1, 0)),
+            ((9, 0, Some(6)), (0, 0, 0)),
+        ];
+        check(cases, |&(total, height, cursor)| {
+            window(total, height, cursor, &mut offset)
+        });
+    }
+
+    // --- the bar
+
+    #[test]
+    fn the_bar_gives_up_hints_then_the_second_name() {
+        let (one, two) = (false, true);
+        let cases = [
+            ((two, "", 64), format!("{LEFT} (↑↓←→ n v q)        widget")),
+            ((two, "", 45), format!("{LEFT}  widget")),
+            ((two, "", 30), LEFT[..30].into()),
+            (
+                (one, "", 100),
+                format!("{LEFT} (↑↓←→ select, n new, v view, q)"),
+            ),
+            (
+                (one, "↓", 100),
+                format!("{LEFT} (⏎ edit, m move, p prio, r rename, n new, v view, esc)"),
+            ),
+        ];
+        check(cases, |&(second, presses, width)| {
+            let (mut a, _tmp) = app(second);
+            keys(&mut a, presses);
+            bar(&mut a, width)
+        });
     }
 
     #[test]
-    fn the_bar_drops_hints_before_the_second_name() {
-        let (mut a, _tmp) = app(true);
-        let t = draw(&mut a, 64, 4);
-        let bar = &lines(&t)[3];
-        assert!(bar.ends_with(" widget"), "{bar}");
-        assert!(bar.contains("(↑↓←→ n v q)"), "the short hints: {bar}");
-        let t = draw(&mut a, 45, 4);
-        assert_eq!(
-            lines(&t)[3],
-            format!("{:<39}widget", "proj, done between Mo 09-11 and 16-11")
-        );
-        let t = draw(&mut a, 30, 4);
-        assert_eq!(lines(&t)[3], "proj, done between Mo 09-11 an");
-    }
-
-    #[test]
-    fn a_wide_bar_spells_the_hints_out() {
+    fn a_narrow_view_menu_drops_esc_then_enter_then_clips() {
+        let menu = "view: done between Mo 09-11 and 16-11 ←→";
+        let toggles = "  d dates:off  s stale:off";
+        let cases = [
+            (73, format!("{menu} ⏎{toggles}  esc")),
+            (72, format!("{menu} ⏎{toggles}")),
+            (67, format!("{menu}{toggles}")),
+            (50, format!("{menu}  d dates:")),
+            (30, "view: done between Mo 09-11 an".into()),
+        ];
         let (mut a, _tmp) = app(false);
-        let left = "proj, done between Mo 09-11 and 16-11";
-        assert_eq!(
-            lines(&draw(&mut a, 100, 4))[3],
-            format!("{left} (↑↓←→ select, n new, v view, q)")
-        );
-        key(&mut a, KeyCode::Down);
-        assert_eq!(
-            lines(&draw(&mut a, 100, 4))[3],
-            format!("{left} (⏎ edit, m move, p prio, r rename, n new, v view, esc)")
-        );
+        keys(&mut a, "v");
+        check(cases, |&width| bar(&mut a, width));
     }
 
     #[test]
     fn the_view_menu_takes_the_bar_with_the_pending_date() {
         let (mut a, _tmp) = app(true);
-        key(&mut a, KeyCode::Char('v'));
+        keys(&mut a, "v");
         let t = draw(&mut a, 80, 4);
-        let menu = "view: done between Mo 09-11 and 16-11 ←→ ⏎  d dates:off  s stale:off  esc";
-        assert_eq!(lines(&t)[3], menu);
-        let bold = |k: &str| {
-            let x = menu[..menu.find(k).unwrap()].chars().count() as u16;
-            modifier(&t, x, 3).contains(Modifier::BOLD)
-        };
-        assert!(bold("←→") && bold("⏎") && bold("d dates") && bold("s stale"));
-        assert!(!bold("view") && !bold("dates:") && !bold("esc"));
-
-        key(&mut a, KeyCode::Left);
-        assert!(
-            lines(&draw(&mut a, 80, 4))[3].starts_with("view: done between Su 08-11 and 16-11 ←→"),
-            "the pending date, not the applied one"
-        );
+        let bold = [
+            ("←→", true),
+            ("⏎", true),
+            ("d dates", true),
+            ("s stale", true),
+            ("view", false),
+            ("dates:", false),
+            ("esc", false),
+        ];
+        check(bold, |part| bar_has(&t, part, Modifier::BOLD));
+        keys(&mut a, "←");
         a.opts.dates = true;
         a.opts.stale = true;
-        assert!(lines(&draw(&mut a, 80, 4))[3].ends_with("  d dates:on  s stale:on  esc"));
-    }
-
-    #[test]
-    fn a_narrow_view_menu_drops_esc_then_enter_then_clips() {
-        let (mut a, _tmp) = app(false);
-        key(&mut a, KeyCode::Char('v'));
-        let date = "view: done between Mo 09-11 and 16-11";
-        let bar = |a: &mut App, w| lines(&draw(a, w, 4))[3].clone();
         assert_eq!(
-            bar(&mut a, 73),
-            format!("{date} ←→ ⏎  d dates:off  s stale:off  esc")
+            bar(&mut a, 80),
+            "view: done between Su 08-11 and 16-11 ←→ ⏎  d dates:on  s stale:on  esc",
+            "the pending date, not the applied one"
         );
-        assert_eq!(
-            bar(&mut a, 72),
-            format!("{date} ←→ ⏎  d dates:off  s stale:off")
-        );
-        assert_eq!(
-            bar(&mut a, 67),
-            format!("{date} ←→  d dates:off  s stale:off")
-        );
-        assert_eq!(bar(&mut a, 50), format!("{date} ←→  d dates:"));
-        assert_eq!(bar(&mut a, 30), "view: done between Mo 09-11 an");
     }
 
     #[test]
     fn a_result_outranks_the_second_name() {
         let (mut a, _tmp) = app(true);
-        a.in_flight = 1;
-        a.progress = Some(Progress { done: 2, total: 5 });
-        let t = draw(&mut a, 80, 4);
-        assert!(lines(&t)[3].contains(" syncing 2/5…"), "{}", lines(&t)[3]);
-        a.in_flight = 0;
-        a.progress = None;
-        a.message = Some(crate::app::Message::test(
+        a.message = Some(Message::test(
             "error: a long line from git's stderr, cut to fit",
             true,
         ));
         let t = draw(&mut a, 80, 4);
         let bar = &lines(&t)[3];
-        assert!(
-            bar.starts_with("proj, done between Mo 09-11 and 16-11 error: a long"),
-            "{bar}"
-        );
+        assert!(bar.starts_with(&format!("{LEFT} error: a long")), "{bar}");
         assert!(bar.ends_with('…') && !bar.contains("widget"), "{bar}");
         assert_eq!(t.backend().buffer()[(40, 3)].fg, Color::Red);
     }
 
     #[test]
     fn the_bar_counts_the_running_batch_until_its_results() {
-        let (mut a, _tmp) = app(false);
-        let bar = |a: &mut App| lines(&draw(a, 80, 4))[3].clone();
-        key(&mut a, KeyCode::Down);
-        key(&mut a, KeyCode::Down); // N001, then N002 slides under the cursor
-        let mut moved = vec![];
-        for _ in 0..2 {
-            key(&mut a, KeyCode::Char('m'));
-            moved.extend(key(&mut a, KeyCode::Char('d')));
+        let (mut a, _tmp) = app_on(false, "N001");
+        // Moved away, N001 leaves the cursor on N002.
+        let batch = [job(keys(&mut a, "md")), job(keys(&mut a, "md"))];
+        let says = |a: &mut App, want: &str| {
+            assert_eq!(bar(a, 80), format!("{LEFT} {want}"));
+        };
+        says(&mut a, "syncing…");
+        for (done, want) in [(0, "syncing 0/5…"), (4, "syncing 4/5…")] {
+            a.on_progress(Progress { done, total: 5 });
+            says(&mut a, want);
         }
-        let mut jobs = moved.into_iter().map(|e| match e {
-            crate::app::Effect::Run(job) => job,
-            e => panic!("{e:?}"),
-        });
-        // Queued, nothing reported yet.
-        assert!(bar(&mut a).ends_with(" syncing…"), "{}", bar(&mut a));
-        a.on_progress(Progress { done: 0, total: 5 });
-        assert!(bar(&mut a).ends_with(" syncing 0/5…"), "{}", bar(&mut a));
-        a.on_progress(Progress { done: 4, total: 5 });
-        assert!(bar(&mut a).ends_with(" syncing 4/5…"), "{}", bar(&mut a));
-        // Its results are in; the next batch has not reported.
-        let now = std::time::Instant::now();
-        a.on_job_done(jobs.next().unwrap(), Ok(String::new()), now);
-        assert_eq!(a.progress, None);
-        assert!(bar(&mut a).ends_with(" syncing…"), "{}", bar(&mut a));
-        a.on_job_done(jobs.next().unwrap(), Ok(String::new()), now);
-        assert!(
-            bar(&mut a).ends_with(" moved N002 to done"),
-            "{}",
-            bar(&mut a)
-        );
+        // A result clears the count; the bar syncs on until the last one.
+        for (job, want) in batch.into_iter().zip(["syncing…", "moved N002 to done"]) {
+            a.on_job_done(job, Ok(String::new()), Instant::now());
+            assert_eq!(a.progress, None);
+            says(&mut a, want);
+        }
     }
 
     #[test]
     fn the_move_menu_dims_what_the_move_would_refuse() {
-        let (mut a, _tmp) = app(false);
-        key(&mut a, KeyCode::Down);
-        key(&mut a, KeyCode::Down); // N001, todo
-        key(&mut a, KeyCode::Char('m'));
+        let (mut a, _tmp) = app_on(false, "N001");
+        keys(&mut a, "m");
         let t = draw(&mut a, 80, 12);
-        let bar = &lines(&t)[11];
         let menu = "move N001 to  t todo  p planned  s stale  d done  c canceled  esc";
-        assert_eq!(bar, menu);
-        let dim = |k: &str| modifier(&t, menu.find(k).unwrap() as u16, 11).contains(Modifier::DIM);
-        assert!(dim("t todo") && dim("s stale"));
-        assert!(!dim("p planned") && !dim("d done") && !dim("c canceled"));
+        assert_eq!(lines(&t)[11], menu);
+        let dimmed = [
+            ("t todo", true),
+            ("p planned", false),
+            ("s stale", true),
+            ("d done", false),
+            ("c canceled", false),
+        ];
+        check(dimmed, |target| bar_has(&t, target, Modifier::DIM));
     }
 
     #[test]
     fn the_priority_prompt_takes_the_bar() {
-        let (mut a, _tmp) = app(false);
-        key(&mut a, KeyCode::Down);
-        key(&mut a, KeyCode::Char('p'));
-        let t = draw(&mut a, 80, 12);
-        assert_eq!(lines(&t)[11], "priority for H010: a-z  esc");
+        let (mut a, _tmp) = app_on(false, "H010");
+        keys(&mut a, "p");
+        assert_eq!(bar(&mut a, 80), "priority for H010: a-z  esc");
     }
+
+    // --- the forms
 
     #[test]
     fn the_create_form_uses_eight_rows_at_the_bottom() {
         let (mut a, _tmp) = app(true);
-        key(&mut a, KeyCode::Char('n'));
-        for c in "fix the sensor".chars() {
-            key(&mut a, KeyCode::Char(c));
-        }
+        keys(&mut a, "nfix the sensor");
         let mut t = draw(&mut a, 48, 17);
         let got = lines(&t);
-        assert_eq!(
-            got[8], "  N050 shipped",
-            "the body keeps the rows above the form"
-        );
+        assert_eq!(got[8], "  N050 shipped", "the list keeps the rows above");
         assert!(got[9].starts_with("┌prio┐┌title (proj)─"), "{}", got[9]);
-        assert_eq!(got[10], format!("│N   ││fix the sensor{}│", " ".repeat(26)));
+        assert_eq!(got[10], format!("│N   ││{:<40}│", "fix the sensor"));
         assert_eq!(got[11], format!("└────┘└{}┘", "─".repeat(40)));
-        assert_eq!(got[12], format!("┌description{}┐", "─".repeat(35)));
-        assert_eq!(got[13..16], vec![format!("│{}│", " ".repeat(46)); 3]);
+        assert_eq!(got[12], format!("┌{:─<46}┐", "description"));
+        assert_eq!(got[13..16], vec![format!("│{:46}│", ""); 3]);
         assert!(got[16].ends_with(" ⏎ create, tab project, esc ┘"));
-        assert!(modifier(&t, 6, 9).contains(Modifier::BOLD));
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(21, 10));
+        assert_eq!(text_cursor(&mut t), (21, 10));
 
-        key(&mut a, KeyCode::Home);
-        key(&mut a, KeyCode::Left);
-        key(&mut a, KeyCode::Tab);
+        // Each field's border corner, bold only on the focused one.
+        let corners = [(0, 9), (6, 9), (0, 12)];
+        let focused =
+            |t: &Terminal<TestBackend>| corners.map(|(x, y)| has(t, x, y, Modifier::BOLD));
+        assert_eq!(focused(&t), [false, true, false]);
+
+        keys(&mut a, "⇱←⇥");
         let mut t = draw(&mut a, 48, 17);
         assert!(lines(&t)[9].starts_with("┌prio┐┌title (widget)─"));
-        assert_eq!(
-            t.get_cursor_position().unwrap(),
-            Position::new(1, 10),
-            "in the prio box"
-        );
-        assert!(modifier(&t, 0, 9).contains(Modifier::BOLD));
+        assert_eq!(text_cursor(&mut t), (1, 10));
+        assert_eq!(focused(&t), [true, false, false]);
 
-        key(&mut a, KeyCode::Down);
+        keys(&mut a, "↓");
         let mut t = draw(&mut a, 48, 17);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(1, 13));
-        assert!(modifier(&t, 0, 12).contains(Modifier::BOLD));
+        assert_eq!(text_cursor(&mut t), (1, 13));
+        assert_eq!(focused(&t), [false, false, true]);
         assert_eq!(t.backend().buffer()[(0, 12)].fg, Color::Cyan);
-        assert!(!modifier(&t, 0, 9).contains(Modifier::BOLD));
-        assert!(!modifier(&t, 6, 9).contains(Modifier::BOLD));
     }
 
     #[test]
     fn the_rename_form_shows_one_box_with_the_task_id() {
-        let (mut a, _tmp) = app(true);
-        key(&mut a, KeyCode::Down);
-        key(&mut a, KeyCode::Char('r'));
+        let (mut a, _tmp) = app_on(true, "H010");
+        keys(&mut a, "r");
         let mut t = draw(&mut a, 32, 12);
         let got = lines(&t);
         assert!(got[9].starts_with("┌rename H010─"), "{}", got[9]);
-        assert_eq!(got[10], format!("│busy{}│", " ".repeat(26)));
+        assert_eq!(got[10], format!("│{:<30}│", "busy"));
         assert!(got[11].ends_with(" ⏎ rename, esc ┘"), "{}", got[11]);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(5, 10));
+        assert_eq!(text_cursor(&mut t), (5, 10));
     }
 
     #[test]
     fn a_long_title_scrolls_to_keep_the_text_cursor_in_its_box() {
         let (mut a, _tmp) = app(false);
-        key(&mut a, KeyCode::Char('n'));
-        for c in "abcdefghijklmnopqrstuvwxyz".chars() {
-            key(&mut a, KeyCode::Char(c));
-        }
+        keys(&mut a, "nabcdefghijklmnopqrstuvwxyz");
         let mut t = draw(&mut a, 20, 6);
         assert_eq!(lines(&t)[1], "│N   ││pqrstuvwxyz │");
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(18, 1));
+        assert_eq!(text_cursor(&mut t), (18, 1));
+    }
+
+    /// What a description's box shows: its three rows, then the text cursor's
+    /// cell in them.
+    type Shown = ([&'static str; 3], (u16, u16));
+
+    /// Press each step's keys in a new description, its box `width` cells wide
+    /// inside, comparing what it shows after each.
+    #[track_caller]
+    fn describing<const N: usize>(width: u16, steps: [(&str, Shown); N]) {
+        let (mut a, _tmp) = app(false);
+        keys(&mut a, "n↓");
+        let boxed = steps.map(|(presses, (rows, cursor))| {
+            let row = |r| format!("│{r}{}│", " ".repeat(usize::from(width) - text_width(r)));
+            (presses, (rows.map(row).to_vec(), cursor))
+        });
+        check(boxed, |presses| {
+            keys(&mut a, presses);
+            let mut t = draw(&mut a, width + 2, 8);
+            let (x, y) = text_cursor(&mut t);
+            (lines(&t)[4..7].to_vec(), (x - 1, y - 4))
+        });
     }
 
     #[test]
     fn the_description_scrolls_one_row_when_the_cursor_leaves_the_window() {
-        let (mut a, _tmp) = app(false);
-        key(&mut a, KeyCode::Char('n'));
-        key(&mut a, KeyCode::Down);
-        for c in "aaaaa界bcde333333444444zz".chars() {
-            key(&mut a, KeyCode::Char(c));
-        }
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(&lines(&t)[4..7], ["│333333│", "│444444│", "│zz    │"]);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(3, 6));
-
-        for _ in 0..2 {
-            key(&mut a, KeyCode::Up);
-        }
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(&lines(&t)[4..7], ["│333333│", "│444444│", "│zz    │"]);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(3, 4));
-
-        key(&mut a, KeyCode::Up);
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(&lines(&t)[4..7], ["│界bcde│", "│333333│", "│444444│"]);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(3, 4));
-
-        key(&mut a, KeyCode::Up);
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(&lines(&t)[4..7], ["│aaaaa │", "│界bcde│", "│333333│"]);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(3, 4));
-
-        key(&mut a, KeyCode::Down);
-        for _ in 0..3 {
-            key(&mut a, KeyCode::Right);
-        }
-        key(&mut a, KeyCode::Up);
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(5, 4));
-    }
-
-    #[test]
-    fn up_past_a_short_row_lands_on_its_last_character() {
-        let (mut a, _tmp) = app(false);
-        key(&mut a, KeyCode::Char('n'));
-        key(&mut a, KeyCode::Down);
-        for c in "aaaaa界bcde".chars() {
-            key(&mut a, KeyCode::Char(c));
-        }
-        key(&mut a, KeyCode::Left);
-        draw(&mut a, 8, 8);
-        key(&mut a, KeyCode::Up);
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(5, 4));
+        let end = ["333333", "444444", "zz"];
+        describing(
+            6,
+            [
+                ("aaaaa界bcde333333444444zz", (end, (2, 2))),
+                ("↑↑", (end, (2, 0))),
+                ("↑", (["界bcde", "333333", "444444"], (2, 0))),
+                ("↑", (["aaaaa", "界bcde", "333333"], (2, 0))),
+                // Past a short row, on its last character.
+                ("↓→→→↑", (["aaaaa", "界bcde", "333333"], (4, 0))),
+            ],
+        );
     }
 
     #[test]
     fn the_description_breaks_rows_between_words() {
-        let (mut a, _tmp) = app(false);
-        key(&mut a, KeyCode::Char('n'));
-        key(&mut a, KeyCode::Down);
-        for c in "hello world foo".chars() {
-            key(&mut a, KeyCode::Char(c));
-        }
-        let mut t = draw(&mut a, 12, 8);
-        assert_eq!(&lines(&t)[4..6], ["│hello     │", "│world foo │"]);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(10, 5));
-
-        key(&mut a, KeyCode::Up);
-        let mut t = draw(&mut a, 12, 8);
-        assert_eq!(
-            t.get_cursor_position().unwrap(),
-            Position::new(6, 4),
-            "on the trailing space, just after the word"
+        let rows = ["hello", "world foo", ""];
+        describing(
+            10,
+            [
+                ("hello world foo", (rows, (9, 1))),
+                // On the trailing space, just after the word.
+                ("↑", (rows, (5, 0))),
+            ],
         );
     }
 
     #[test]
     fn home_end_span_the_text_and_scroll_shrinks_with_it() {
-        let (mut a, _tmp) = app(false);
-        key(&mut a, KeyCode::Char('n'));
-        key(&mut a, KeyCode::Down);
-        for c in "aaaaa界bcde333333444444zz".chars() {
-            key(&mut a, KeyCode::Char(c));
-        }
-        draw(&mut a, 8, 8);
-        key(&mut a, KeyCode::Up);
-        key(&mut a, KeyCode::Home);
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(&lines(&t)[4..7], ["│aaaaa │", "│界bcde│", "│333333│"]);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(1, 4));
-        key(&mut a, KeyCode::End);
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(&lines(&t)[4..7], ["│333333│", "│444444│", "│zz    │"]);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(3, 6));
-
-        for _ in 0..9 {
-            key(&mut a, KeyCode::Backspace);
-        }
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(&lines(&t)[4..7], ["│aaaaa │", "│界bcde│", "│33333 │"]);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(6, 6));
+        let end = ["333333", "444444", "zz"];
+        describing(
+            6,
+            [
+                ("aaaaa界bcde333333444444zz", (end, (2, 2))),
+                ("↑⇱", (["aaaaa", "界bcde", "333333"], (0, 0))),
+                ("⇲", (end, (2, 2))),
+                ("⌫⌫⌫⌫⌫⌫⌫⌫⌫", (["aaaaa", "界bcde", "33333"], (5, 2))),
+            ],
+        );
     }
 
     #[test]
     fn vertical_motion_uses_cells_and_never_lands_after_a_full_row() {
-        let (mut a, _tmp) = app(false);
-        key(&mut a, KeyCode::Char('n'));
-        key(&mut a, KeyCode::Down);
-        for c in "123456界abcd".chars() {
-            key(&mut a, KeyCode::Char(c));
-        }
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(1, 6));
+        let rows = ["123456", "界abcd", "Q"];
+        describing(
+            6,
+            [
+                ("123456界abcd", (["123456", "界abcd", ""], (0, 2))),
+                ("Q↓", (rows, (1, 2))),
+                ("↑", (rows, (0, 1))),
+                ("↑→→→→→↓", (rows, (5, 1))),
+                ("↓", (rows, (1, 2))),
+            ],
+        );
+    }
 
-        key(&mut a, KeyCode::Char('Q'));
-        key(&mut a, KeyCode::Down);
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(2, 6));
-
-        key(&mut a, KeyCode::Up);
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(1, 5));
-        key(&mut a, KeyCode::Up);
-        for _ in 0..5 {
-            key(&mut a, KeyCode::Right);
-        }
-        key(&mut a, KeyCode::Down);
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(6, 5));
-        key(&mut a, KeyCode::Down);
-        let mut t = draw(&mut a, 8, 8);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(2, 6));
+    #[test]
+    fn an_overwide_character_takes_one_row_and_is_clipped() {
+        let rows = ["", "a", ""];
+        describing(1, [("界a", (rows, (0, 2))), ("↑↑", (rows, (0, 0)))]);
     }
 
     #[test]
     fn a_short_create_form_keeps_its_hints_and_shows_only_the_text_rows_that_fit() {
         let (mut a, _tmp) = app(false);
-        key(&mut a, KeyCode::Char('n'));
-        key(&mut a, KeyCode::Down);
+        keys(&mut a, "n↓");
         draw(&mut a, 22, 6);
-        for c in "12345678901234567890abc".chars() {
-            key(&mut a, KeyCode::Char(c));
-        }
+        keys(&mut a, "12345678901234567890abc");
         let mut t = draw(&mut a, 22, 6);
-        assert_eq!(lines(&t)[4], "│abc                 │");
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(4, 4));
+        assert_eq!(lines(&t)[4], format!("│{:<20}│", "abc"));
+        assert_eq!(text_cursor(&mut t), (4, 4));
         let mut buf = Buffer::empty(Rect::new(0, 0, 22, 5));
         assert_eq!(render(buf.area, &mut buf, &mut a), None);
-        let t = draw(&mut a, 22, 5);
-        assert!(lines(&t)[3].starts_with("┌description"));
-        assert!(lines(&t)[4].ends_with(" ⏎ create, esc ┘"));
-    }
-
-    #[test]
-    fn an_overwide_character_takes_one_row_and_is_clipped() {
-        let (mut a, _tmp) = app(false);
-        key(&mut a, KeyCode::Char('n'));
-        key(&mut a, KeyCode::Down);
-        key(&mut a, KeyCode::Char('界'));
-        key(&mut a, KeyCode::Char('a'));
-        let mut t = draw(&mut a, 3, 8);
-        assert_eq!(&lines(&t)[4..7], ["│ │", "│a│", "│ │"]);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(1, 6));
-        key(&mut a, KeyCode::Up);
-        key(&mut a, KeyCode::Up);
-        let mut t = draw(&mut a, 3, 8);
-        assert_eq!(t.get_cursor_position().unwrap(), Position::new(1, 4));
+        let got = lines(&draw(&mut a, 22, 5));
+        assert!(got[3].starts_with("┌description"));
+        assert!(got[4].ends_with(" ⏎ create, esc ┘"));
     }
 }

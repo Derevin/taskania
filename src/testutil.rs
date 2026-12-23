@@ -1,20 +1,24 @@
 //! Fixtures shared by the unit tests: temp dirs, a tasks repo with a remote,
 //! and an app over task files on disk.
 
+use std::fmt::Debug;
 use std::fs;
 use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::CellWidth;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::app::{App, Config, Effect, ListOpts};
+use crate::app::{App, Config, Effect, Form, Job, ListOpts, Mode};
 use crate::clock::Date;
+use crate::engine::{Call, Engine};
+use crate::tasks::Tasks;
 use crate::ui;
 
 /// A directory removed on drop.
@@ -80,6 +84,13 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// An empty git checkout at `dir`, its parents made too.
+pub fn checkout(dir: PathBuf) -> PathBuf {
+    fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q"]);
+    dir
+}
+
 /// A tasks repo cloned from a bare origin, every project with all its status
 /// directories.
 pub struct TasksRepo {
@@ -117,6 +128,18 @@ impl TasksRepo {
 
     pub fn root(&self) -> PathBuf {
         self.tmp.path().join("tasks")
+    }
+
+    pub fn tasks(&self) -> Tasks {
+        Tasks::new(self.root())
+    }
+
+    pub fn engine(&self) -> Engine {
+        Engine::new(self.tasks())
+    }
+
+    pub fn read(&self, file: &str) -> String {
+        fs::read_to_string(self.root().join(file)).unwrap()
     }
 
     /// A task file, committed and pushed.
@@ -185,6 +208,13 @@ impl TasksRepo {
     }
 }
 
+/// The day the app fixture takes for today, a Monday.
+pub const TODAY: Date = Date {
+    year: 2026,
+    month: 11,
+    day: 16,
+};
+
 /// What the app fixture's primary lists: an open queue, a blank line, the
 /// done tail.
 pub const PROJ: &str = "\
@@ -210,6 +240,15 @@ pub fn put(root: &Path, project: &str, status: &str, file: &str, body: &str) {
     fs::write(dir.join(file), body).unwrap();
 }
 
+/// [`put`], the file last touched `days_ago`.
+pub fn put_aged(root: &Path, project: &str, status: &str, file: &str, body: &str, days_ago: u64) {
+    put(root, project, status, file, body);
+    let path = root.join(project).join(status).join(file);
+    let touched = SystemTime::now() - Duration::from_secs(days_ago * 86_400);
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(touched).unwrap();
+}
+
 /// An app over task files listing as PROJ, and as WIDGET beside it when
 /// `second`. The files go away with the returned dir.
 pub fn app(second: bool) -> (App, TempDir) {
@@ -233,17 +272,111 @@ pub fn app(second: bool) -> (App, TempDir) {
         editor: Some("micro".into()),
     };
     let mut a = App::new(cfg, Instant::now());
-    a.today = Date {
-        year: 2026,
-        month: 11,
-        day: 16,
-    };
+    a.today = TODAY;
     a.relist();
     (a, tmp)
 }
 
-pub fn key(a: &mut App, code: KeyCode) -> Vec<Effect> {
-    a.on_key(KeyEvent::from(code), Instant::now())
+/// [`app`] with the cursor on the task `name`, "N001".
+#[track_caller]
+pub fn app_on(second: bool, name: &str) -> (App, TempDir) {
+    let (mut a, tmp) = app(second);
+    cursor_to(&mut a, name);
+    (a, tmp)
+}
+
+/// Move a hidden cursor to the fixture's task `name` by its keys.
+#[track_caller]
+pub fn cursor_to(a: &mut App, name: &str) {
+    let nth = |list: &str| {
+        let mut tasks = list.lines().filter_map(|l| l.strip_prefix("  "));
+        tasks.position(|l| l.starts_with(name))
+    };
+    match (nth(PROJ), nth(WIDGET)) {
+        (Some(n), _) => keys(a, &"↓".repeat(n + 1)),
+        (None, Some(n)) => keys(a, &format!("→{}", "↓".repeat(n))),
+        (None, None) => panic!("no {name} in the fixture"),
+    };
+    let on = a.cursor_task().map(|(_, task)| task.name());
+    assert_eq!(on.as_deref(), Some(name));
+}
+
+/// Press the keys `text` spells and return all their effects. A character is
+/// its own key; `↑↓←→⏎`, `⎋` Esc, `⇥⇤` Tab and BackTab, `⇱⇲` Home and End,
+/// `⌫⌦` Backspace and Delete are theirs. `⌃` or `⌥` holds Ctrl or Alt for the
+/// next key. Any other arrow or technical symbol panics.
+pub fn keys(a: &mut App, text: &str) -> Vec<Effect> {
+    keys_at(a, text, Instant::now())
+}
+
+/// [`keys`], all pressed at `now`.
+pub fn keys_at(a: &mut App, text: &str, now: Instant) -> Vec<Effect> {
+    let mut effects = vec![];
+    let mut held = KeyModifiers::NONE;
+    for c in text.chars() {
+        let code = match c {
+            '⌃' => {
+                held |= KeyModifiers::CONTROL;
+                continue;
+            }
+            '⌥' => {
+                held |= KeyModifiers::ALT;
+                continue;
+            }
+            '↑' => KeyCode::Up,
+            '↓' => KeyCode::Down,
+            '←' => KeyCode::Left,
+            '→' => KeyCode::Right,
+            '⏎' => KeyCode::Enter,
+            '⎋' => KeyCode::Esc,
+            '⇥' => KeyCode::Tab,
+            '⇤' => KeyCode::BackTab,
+            '⇱' => KeyCode::Home,
+            '⇲' => KeyCode::End,
+            '⌫' => KeyCode::Backspace,
+            '⌦' => KeyCode::Delete,
+            '\u{2190}'..='\u{23ff}' => panic!("no key for {c} in {text:?}"),
+            c => KeyCode::Char(c),
+        };
+        effects.extend(a.on_key(KeyEvent::new(code, held), now));
+        held = KeyModifiers::NONE;
+    }
+    assert!(held.is_empty(), "no key after the modifier in {text:?}");
+    effects
+}
+
+/// The one job among `effects`, which hold nothing else.
+#[track_caller]
+pub fn job(effects: Vec<Effect>) -> Job {
+    match <[Effect; 1]>::try_from(effects) {
+        Ok([Effect::Run(job)]) => job,
+        other => panic!("not one job: {other:?}"),
+    }
+}
+
+pub fn create(project: &str, letter: char, title: &str, body: &str) -> Call {
+    Call::Create {
+        project: project.into(),
+        letter,
+        title: title.into(),
+        body: body.into(),
+    }
+}
+
+/// The open form.
+#[track_caller]
+pub fn form(a: &App) -> &Form {
+    match &a.mode {
+        Mode::Form(f) => f,
+        _ => panic!("no form"),
+    }
+}
+
+/// The bar's message and whether it is an error; empty without one.
+pub fn message(a: &App) -> (&str, bool) {
+    a.message
+        .as_ref()
+        .map_or(("", false), |m| (&m.text, m.error))
 }
 
 /// One frame of the app, `w` by `h`.
@@ -277,4 +410,30 @@ pub fn lines(t: &Terminal<TestBackend>) -> Vec<String> {
             s.trim_end().to_string()
         })
         .collect()
+}
+
+/// The bar at `width` cells.
+pub fn bar(a: &mut App, width: u16) -> String {
+    lines(&draw(a, width, 4)).remove(3)
+}
+
+/// Compare every case of a table before failing, so that one wrong or
+/// panicking case does not hide the next.
+#[track_caller]
+pub fn check<C: Debug, T: Debug + PartialEq<W>, W: Debug>(
+    cases: impl IntoIterator<Item = (C, W)>,
+    mut got: impl FnMut(&C) -> T,
+) {
+    let wrong: Vec<String> = cases
+        .into_iter()
+        .filter_map(|(case, want)| {
+            let got = match catch_unwind(AssertUnwindSafe(|| got(&case))) {
+                Ok(got) if got == want => return None,
+                Ok(got) => format!("{got:?}"),
+                Err(_) => "a panic, printed above".into(),
+            };
+            Some(format!("case {case:?}\n   got {got}\n  want {want:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

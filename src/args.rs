@@ -372,12 +372,14 @@ fn whole(s: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::check;
 
     fn run(argv: &[&str]) -> Result<Parsed, String> {
         parse(argv.iter().map(|s| s.to_string()))
     }
 
-    fn verb(argv: &[&str]) -> (Option<String>, Verb) {
+    /// The project and verb `argv` runs.
+    fn runs(argv: &[&str]) -> (Option<String>, Verb) {
         match run(argv) {
             Ok(Parsed::Run { project, verb }) => (project, verb),
             other => panic!("{argv:?}: {other:?}"),
@@ -387,273 +389,132 @@ mod tests {
     #[test]
     fn bare_and_help_print_the_top_help() {
         for argv in [&[][..], &["--help"], &["-h"]] {
-            assert_eq!(run(argv), Ok(Parsed::Help(HELP)));
+            assert_eq!(run(argv), Ok(Parsed::Help(HELP)), "{argv:?}");
         }
         assert!(HELP.lines().nth(1).unwrap().starts_with("Usage: taskania"));
     }
 
     #[test]
     fn every_verb_has_help_with_a_usage_line() {
-        for spec in &SPECS {
+        for Spec { name, help, .. } in &SPECS {
             for flag in ["--help", "-h"] {
-                assert_eq!(run(&[spec.name, flag]), Ok(Parsed::Help(spec.help)));
+                assert_eq!(run(&[name, flag]), Ok(Parsed::Help(help)));
             }
-            let usage = format!("Usage: taskania {}", spec.name);
+            let usage = help.lines().nth(1).unwrap();
             assert!(
-                spec.help.lines().nth(1).unwrap().starts_with(&usage),
-                "{}",
-                spec.name
+                usage.starts_with(&format!("Usage: taskania {name}")),
+                "{name}: {usage}"
             );
-            assert!(
-                HELP.contains(&format!("\n  {} ", spec.name)),
-                "{}",
-                spec.name
-            );
+            assert!(HELP.contains(&format!("\n  {name} ")), "{name}");
         }
-        assert_eq!(
-            run(&["move", "x", "--help", "y"]),
-            Ok(Parsed::Help(SPECS[5].help))
-        );
+        let create = SPECS.iter().find(|s| s.name == "create").unwrap();
+        let usage = create.help.lines().nth(1).unwrap();
+        assert!(usage.contains(" [--from [PROJECT/]ID] "), "{usage}");
+        let help = run(&["move", "x", "--help", "y"]);
+        assert_eq!(help, Ok(Parsed::Help(SPECS[5].help)));
     }
 
     #[test]
     fn watch_takes_only_with() {
-        assert_eq!(run(&["--watch"]), Ok(Parsed::Watch { with: None }));
-        assert_eq!(
-            run(&["--with", "dotfiles", "--watch"]),
-            Ok(Parsed::Watch {
-                with: Some("dotfiles".into())
-            })
-        );
-        assert_eq!(run(&["--watch", "--help"]), Ok(Parsed::Help(WATCH_HELP)));
-        assert_eq!(run(&["-h", "--watch"]), Ok(Parsed::Help(WATCH_HELP)));
-        for gone in [
-            "--project",
-            "--recent",
-            "--poll",
-            "--dates",
-            "--labs",
-            "--stale",
-            "--once",
-        ] {
-            assert_eq!(
-                run(&["--watch", gone]),
-                Err(format!("unexpected argument: {gone}"))
-            );
-        }
-        assert_eq!(
-            run(&["--watch", "--with"]),
-            Err("--with needs a value".into())
-        );
-        assert_eq!(
-            run(&["--with", "x"]),
-            Err("--with goes with --watch".into())
-        );
-        assert!(
-            run(&["bogus"])
-                .unwrap_err()
-                .starts_with("unknown verb: bogus")
-        );
+        let with = Some("dotfiles".into());
+        let cases = [
+            (&["--watch"][..], Parsed::Watch { with: None }),
+            (&["--with", "dotfiles", "--watch"], Parsed::Watch { with }),
+            (&["--watch", "--help"], Parsed::Help(WATCH_HELP)),
+            (&["-h", "--watch"], Parsed::Help(WATCH_HELP)),
+        ];
+        check(cases, |argv| run(argv).unwrap());
     }
 
     #[test]
     fn verbs_take_their_positionals_and_project_anywhere() {
-        assert_eq!(
-            verb(&["claim", "N001-x", "--project", "widget"]),
-            (Some("widget".into()), Verb::Claim("N001-x".into()))
-        );
-        assert_eq!(
-            verb(&["done", "--force", "N001-x.md"]),
-            (
-                None,
-                Verb::Done {
-                    file: "N001-x.md".into(),
-                    force: true
-                }
-            )
-        );
-        assert_eq!(
-            verb(&["move", "N001-x", "done"]).1,
-            Verb::Move {
-                file: "N001-x".into(),
-                to: "done".into()
-            }
-        );
-        assert_eq!(
-            verb(&["reprioritize", "42", "h"]).1,
-            Verb::Reprioritize {
-                task: "42".into(),
-                letter: "h".into()
-            }
-        );
-        assert_eq!(
-            verb(&["rename", "42", "New title"]).1,
-            Verb::Rename {
-                task: "42".into(),
-                title: "New title".into()
-            }
-        );
-        assert_eq!(verb(&["next-id", "--project", "p"]).1, Verb::NextId);
-        assert_eq!(
-            verb(&["commit", "Edit: x"]).1,
-            Verb::Commit("Edit: x".into())
-        );
-        assert_eq!(verb(&["project"]).1, Verb::Project);
-    }
-
-    #[test]
-    fn create_joins_its_title_words() {
-        let create = |letter: &str, title: &str| Verb::Create {
-            letter: letter.into(),
-            title: title.into(),
-            body: None,
-            new_project: false,
-            from: None,
+        let widget = || Some("widget".to_string());
+        let claim = || Verb::Claim("N001-x".into());
+        let done = Verb::Done {
+            file: "N001-x.md".into(),
+            force: true,
         };
-        assert_eq!(
-            verb(&["create", "fix", "the", "thing"]).1,
-            create("N", "fix the thing")
-        );
-        assert_eq!(verb(&["create", "-p", "h", "x y"]).1, create("h", "x y"));
-        assert_eq!(verb(&["create", "-pU", "x"]).1, create("U", "x"));
-        assert_eq!(
-            verb(&["create", "--", "-5", "degrees"]).1,
-            create("N", "-5 degrees")
-        );
-        assert_eq!(verb(&["create"]).1, create("N", ""));
-    }
-
-    #[test]
-    fn only_create_takes_the_new_project_flag() {
-        assert_eq!(
-            verb(&["create", "--project", "p", "x", "--new-project"]),
-            (
-                Some("p".into()),
-                Verb::Create {
-                    letter: "N".into(),
-                    title: "x".into(),
-                    body: None,
-                    new_project: true,
-                    from: None,
-                }
-            )
-        );
-        for spec in SPECS.iter().filter(|spec| spec.name != "create") {
-            assert_eq!(
-                run(&[spec.name, "--new-project"]),
-                Err(format!("{}: unexpected argument: --new-project", spec.name))
-            );
-        }
-    }
-
-    #[test]
-    fn create_takes_one_body_inline_or_from_a_file() {
-        let body = |argv: &[&str]| match verb(argv).1 {
-            Verb::Create { title, body, .. } => (title, body),
-            other => panic!("{other:?}"),
+        let to_done = Verb::Move {
+            file: "N001-x".into(),
+            to: "done".into(),
         };
+        let reprioritize = Verb::Reprioritize {
+            task: "42".into(),
+            letter: "h".into(),
+        };
+        let rename = Verb::Rename {
+            task: "42".into(),
+            title: "New title".into(),
+        };
+        let cases = [
+            (&["claim", "N001-x"][..], (None, claim())),
+            (
+                &["claim", "N001-x", "--project", "widget"],
+                (widget(), claim()),
+            ),
+            (
+                &["claim", "--project", "widget", "N001-x"],
+                (widget(), claim()),
+            ),
+            (&["done", "--force", "N001-x.md"], (None, done)),
+            (&["move", "N001-x", "done"], (None, to_done)),
+            (&["reprioritize", "42", "h"], (None, reprioritize)),
+            (&["rename", "42", "New title"], (None, rename)),
+            (
+                &["next-id", "--project", "widget"],
+                (widget(), Verb::NextId),
+            ),
+            (
+                &["commit", "Edit: x"],
+                (None, Verb::Commit("Edit: x".into())),
+            ),
+            (&["project"], (None, Verb::Project)),
+        ];
+        check(cases, |argv| runs(argv));
+    }
+
+    #[test]
+    fn create_takes_a_title_a_letter_one_body_and_an_origin() {
         let text = |s: &str| Some(Body::Text(s.into()));
         let file = |s: &str| Some(Body::File(s.into()));
-        assert_eq!(
-            body(&["create", "--body", "Do it.", "x", "y"]),
-            ("x y".into(), text("Do it."))
-        );
-        assert_eq!(
-            body(&["create", "x", "-b", "-5 degrees"]).1,
-            text("-5 degrees")
-        );
-        assert_eq!(body(&["create", "-bGlued", "x"]).1, text("Glued"));
-        assert_eq!(
-            body(&["create", "--body-file", "b.md", "x"]).1,
-            file("b.md")
-        );
-        assert_eq!(body(&["create", "-F", "-", "x"]), ("x".into(), file("-")));
-        assert_eq!(body(&["create", "-F-", "x"]).1, file("-"));
-        for argv in [
-            &["create", "-b", "a", "-F", "f", "x"][..],
-            &["create", "--body-file", "f", "--body", "a", "x"],
-            &["create", "-b", "a", "-bc", "x"],
-        ] {
-            assert_eq!(
-                run(argv),
-                Err("create takes at most one --body or --body-file".into())
-            );
-        }
-        assert_eq!(run(&["create", "x", "-b"]), Err("-b needs a value".into()));
-        assert_eq!(
-            run(&["create", "x", "--body-file"]),
-            Err("--body-file needs a value".into())
-        );
-        assert_eq!(
-            run(&["list", "-b", "x"]),
-            Err("list: unexpected argument: -b".into())
-        );
-    }
-
-    #[test]
-    fn create_takes_one_from_and_leaves_its_value_unchecked() {
-        let from = |argv: &[&str]| match verb(argv).1 {
-            Verb::Create { title, from, .. } => (title, from),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(
-            from(&["create", "--from", "92", "x", "y"]),
-            ("x y".into(), Some("92".into()))
-        );
-        assert_eq!(
-            from(&["create", "x", "--from", "widget/005"]).1,
-            Some("widget/005".into())
-        );
-        assert_eq!(
-            from(&["create", "--from", "bogus", "x"]).1,
-            Some("bogus".into())
-        );
-        assert_eq!(from(&["create", "x"]).1, None);
-        assert_eq!(
-            run(&["create", "--from", "1", "--from", "2", "x"]),
-            Err("create takes at most one --from".into())
-        );
-        assert_eq!(
-            run(&["create", "x", "--from"]),
-            Err("--from needs a value".into())
-        );
-        for spec in SPECS.iter().filter(|spec| spec.name != "create") {
-            assert_eq!(
-                run(&[spec.name, "--from", "1"]),
-                Err(format!("{}: unexpected argument: --from", spec.name))
-            );
-        }
-        let create = SPECS.iter().find(|spec| spec.name == "create").unwrap();
-        assert!(
-            create
-                .help
-                .lines()
-                .nth(1)
-                .unwrap()
-                .contains(" [--from [PROJECT/]ID] "),
-            "{}",
-            create.help
-        );
+        let titled = |title| ("N", title, None, false, None);
+        let with = |body| ("N", "x", body, false, None);
+        let from = |origin| ("N", "x", None, false, Some(origin));
+        let cases = [
+            (&["fix", "the", "thing"][..], titled("fix the thing")),
+            (&["--", "-5", "degrees"], titled("-5 degrees")),
+            (&[], titled("")),
+            (&["-p", "h", "x y"], ("h", "x y", None, false, None)),
+            (&["-pU", "x"], ("U", "x", None, false, None)),
+            (&["x", "--new-project"], ("N", "x", None, true, None)),
+            (&["--body", "Do it.", "x"], with(text("Do it."))),
+            (&["x", "-b", "-5 degrees"], with(text("-5 degrees"))),
+            (&["-bGlued", "x"], with(text("Glued"))),
+            (&["--body-file", "b.md", "x"], with(file("b.md"))),
+            (&["-F", "-", "x"], with(file("-"))),
+            (&["-F-", "x"], with(file("-"))),
+            // The origin's value is checked against the tasks, not here.
+            (&["--from", "92", "x"], from("92")),
+            (&["x", "--from", "widget/005"], from("widget/005")),
+            (&["--from", "bogus", "x"], from("bogus")),
+        ]
+        .map(|(args, (letter, title, body, new_project, from))| {
+            let verb = Verb::Create {
+                letter: letter.into(),
+                title: title.into(),
+                body,
+                new_project,
+                from: from.map(String::from),
+            };
+            (args, (None, verb))
+        });
+        check(cases, |args| runs(&[&["create"], *args].concat()));
     }
 
     #[test]
     fn list_takes_its_flags() {
-        let (project, v) = verb(&[
-            "list",
-            "--status",
-            "todo",
-            "done",
-            "--recent",
-            "3",
-            "--project",
-            "p",
-            "--all",
-            "--verbose",
-            "--no-header",
-            "--ids",
-            "--no-stale",
-            "--dates",
-        ]);
+        let argv = "list --status todo done --recent 3 --project p --all --verbose \
+                    --no-header --ids --no-stale --dates";
         let want = ListArgs {
             statuses: vec![Status::Todo, Status::Done],
             all: true,
@@ -664,50 +525,71 @@ mod tests {
             dates: true,
             recent: Some(3),
         };
-        assert_eq!((project, v), (Some("p".into()), Verb::List(want)));
-        assert_eq!(
-            run(&["list", "--status", "bogus"]),
-            Err("list: unexpected argument: bogus".into())
-        );
-        assert!(run(&["list", "--recent", "x"]).is_err());
-        assert!(run(&["list", "--recent", "-1"]).is_err());
-        assert_eq!(
-            run(&["list", "--no-workers"]),
-            Err("list: unexpected argument: --no-workers".into())
-        );
-        assert_eq!(
-            run(&["list", "widget"]),
-            Err("list: unexpected argument: widget".into())
-        );
+        let argv: Vec<&str> = argv.split_whitespace().collect();
+        assert_eq!(runs(&argv), (Some("p".into()), Verb::List(want)));
     }
 
     #[test]
     fn bad_input_is_an_error() {
-        assert_eq!(
-            run(&["claim"]),
-            Err("claim needs FILE (taskania claim --help)".into())
-        );
-        assert_eq!(
-            run(&["move", "N001-x"]),
-            Err("move needs STATUS (taskania move --help)".into())
-        );
-        assert_eq!(
-            run(&["claim", "a", "b"]),
-            Err("claim: unexpected argument: b".into())
-        );
-        assert_eq!(
-            run(&["claim", "--project"]),
-            Err("--project needs a value".into())
-        );
-        assert_eq!(
-            run(&["claim", "--force", "a"]),
-            Err("claim: unexpected argument: --force".into())
-        );
-        for name in ["commit", "project"] {
-            assert_eq!(
-                run(&[name, "--project", "p", "m"]),
-                Err(format!("{name}: unexpected argument: --project"))
-            );
+        let one_body = "create takes at most one --body or --body-file";
+        let days = "--recent takes a whole-number day count";
+        let mut cases = [
+            ("bogus", "unknown verb: bogus (taskania --help lists them)"),
+            ("--with x", "--with goes with --watch"),
+            // A missing or an extra positional.
+            ("claim", "claim needs FILE (taskania claim --help)"),
+            ("move N001-x", "move needs STATUS (taskania move --help)"),
+            ("claim a b", "claim: unexpected argument: b"),
+            ("list widget", "list: unexpected argument: widget"),
+            ("list --status bogus", "list: unexpected argument: bogus"),
+            // A missing or a bad value.
+            ("--watch --with", "--with needs a value"),
+            ("claim --project", "--project needs a value"),
+            ("create x -b", "-b needs a value"),
+            ("create x --body-file", "--body-file needs a value"),
+            ("create x --from", "--from needs a value"),
+            ("list --recent x", days),
+            ("list --recent -1", days),
+            // One given twice.
+            ("create -b a -F f x", one_body),
+            ("create --body-file f --body a x", one_body),
+            ("create -b a -bc x", one_body),
+            (
+                "create --from 1 --from 2 x",
+                "create takes at most one --from",
+            ),
+            // Another verb's flag, or none's.
+            ("claim --force a", "claim: unexpected argument: --force"),
+            ("list -b x", "list: unexpected argument: -b"),
+            (
+                "list --no-workers",
+                "list: unexpected argument: --no-workers",
+            ),
+            (
+                "commit --project p m",
+                "commit: unexpected argument: --project",
+            ),
+            (
+                "project --project p",
+                "project: unexpected argument: --project",
+            ),
+        ]
+        .map(|(argv, error)| (argv.to_string(), error.to_string()))
+        .to_vec();
+        for flag in "--project --recent --poll --dates --labs --stale --once".split(' ') {
+            cases.push((
+                format!("--watch {flag}"),
+                format!("unexpected argument: {flag}"),
+            ));
         }
+        for Spec { name, .. } in SPECS.iter().filter(|s| s.name != "create") {
+            for flag in ["--new-project", "--from"] {
+                let error = format!("{name}: unexpected argument: {flag}");
+                cases.push((format!("{name} {flag} 1"), error));
+            }
+        }
+        check(cases.into_iter().map(|(argv, e)| (argv, Err(e))), |argv| {
+            run(&argv.split(' ').collect::<Vec<_>>())
+        });
     }
 }

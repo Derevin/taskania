@@ -768,7 +768,7 @@ fn next_id(dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{TasksRepo, write_script};
+    use crate::testutil::{TasksRepo, check, git, write_script};
     use std::cell::RefCell;
 
     const UNPUSHED: &str =
@@ -784,97 +784,68 @@ mod tests {
         (results, seen.into_inner())
     }
 
-    fn counted(to: usize) -> Vec<String> {
-        (0..=to).map(|n| format!("{n}/{to}")).collect()
+    fn create(t: &Tasks, letter: &str, title: &str) -> Change {
+        t.create("proj", false, letter, title, "", None)
+    }
+
+    fn created(name: &str) -> Result<String, String> {
+        Ok(format!("--- Created: proj/{name}.md ---\n"))
+    }
+
+    fn refused(error: &str) -> Result<String, String> {
+        Err(format!("error: {error}"))
     }
 
     #[test]
     fn create_writes_the_trimmed_body_or_an_empty_file() {
         let r = TasksRepo::new(&["proj"]);
-        let t = Tasks::new(r.root());
+        r.seed("proj", "todo", "N001-x.md", "");
+        let t = r.tasks();
+        let body = "  Check its reading.  \n";
         let batch = vec![
-            t.create("proj", false, "N", "one", "  Check its reading.  \n", None),
-            t.create("proj", false, "N", "two", "  \t", None),
+            t.create("proj", false, "N", "one", body, None),
+            t.create("proj", false, "H", "two", "  \t", None),
         ];
         let (results, _) = publish(&t, batch);
-        assert!(results.iter().all(Result::is_ok), "{results:?}");
-        assert_eq!(
-            fs::read_to_string(r.root().join("proj/todo/N001-one.md")).unwrap(),
-            "Check its reading.\n"
-        );
-        assert_eq!(
-            fs::read_to_string(r.root().join("proj/todo/N002-two.md")).unwrap(),
-            ""
-        );
-    }
-
-    #[test]
-    fn a_batch_commits_each_change_and_pushes_once() {
-        let r = TasksRepo::new(&["proj"]);
-        r.seed("proj", "todo", "N001-x.md", "");
-        r.count_pushes();
-        let t = Tasks::new(r.root());
-        let batch = vec![
-            t.create("proj", false, "N", "one", "", None),
-            t.create("proj", false, "H", "two", "", None),
-        ];
-        let (results, seen) = publish(&t, batch);
-        assert_eq!(
-            results,
-            vec![
-                Ok("--- Created: proj/N002-one.md ---\n".into()),
-                Ok("--- Created: proj/H003-two.md ---\n".into()),
-            ]
-        );
-        assert_eq!(r.subjects(2), ["Add: two", "Add: one"]);
-        assert!(r.pushed());
-        assert_eq!(r.pushes(), 1);
-        // A pull, an add and a commit for each, a pull and a push.
-        assert_eq!(seen, counted(7));
+        assert_eq!(results, [created("N002-one"), created("H003-two")]);
+        assert_eq!(r.read("proj/todo/N002-one.md"), "Check its reading.\n");
+        assert_eq!(r.read("proj/todo/H003-two.md"), "");
     }
 
     #[test]
     fn a_batch_of_one_counts_five_git_commands() {
         let r = TasksRepo::new(&["proj"]);
-        let t = Tasks::new(r.root());
-        let (results, seen) = publish(&t, vec![t.create("proj", false, "N", "one", "", None)]);
-        assert_eq!(
-            results,
-            vec![Ok("--- Created: proj/N001-one.md ---\n".into())]
-        );
-        assert_eq!(seen, counted(5));
+        let t = r.tasks();
+        let (results, seen) = publish(&t, vec![create(&t, "N", "one")]);
+        assert_eq!(results, [created("N001-one")]);
+        assert_eq!(seen, ["0/5", "1/5", "2/5", "3/5", "4/5", "5/5"]);
     }
 
     #[test]
     fn a_failing_change_fails_alone() {
         let r = TasksRepo::new(&["proj"]);
         r.count_pushes();
-        let t = Tasks::new(r.root());
+        let t = r.tasks();
         let batch = vec![
-            t.create("proj", false, "N", "one", "", None),
+            create(&t, "N", "one"),
             t.move_task("proj", "N404-gone", "done"),
             t.commit("Edit: nothing"),
             t.reprioritize("proj", "1", "7"),
-            t.create("proj", false, "N", "two", "", None),
+            create(&t, "N", "two"),
         ];
         let (mut results, seen) = publish(&t, batch);
-        let nothing = results[2].clone().unwrap_err();
+        let nothing = results.remove(2).unwrap_err();
         assert!(
             nothing.ends_with("nothing to commit, working tree clean"),
             "{nothing}"
         );
-        results[2] = Err(String::new());
         assert_eq!(
             results,
-            vec![
-                Ok("--- Created: proj/N001-one.md ---\n".into()),
-                Err("error: N404-gone.md not found in proj".into()),
-                Err(String::new()),
-                Err(
-                    "error: priority must be a single letter A-Z (see ~/repos/tasks/CLAUDE.md)"
-                        .into()
-                ),
-                Ok("--- Created: proj/N002-two.md ---\n".into()),
+            [
+                created("N001-one"),
+                refused("N404-gone.md not found in proj"),
+                refused("priority must be a single letter A-Z (see ~/repos/tasks/CLAUDE.md)"),
+                created("N002-two"),
             ]
         );
         assert_eq!(r.subjects(2), ["Add: two", "Add: one"]);
@@ -883,10 +854,8 @@ mod tests {
         // The refused reprioritize is never counted; the failed move gives
         // back its add and commit, so the count still reaches the total.
         assert_eq!(
-            seen,
-            [
-                "0/11", "1/11", "2/11", "3/11", "3/9", "4/9", "5/9", "6/9", "7/9", "8/9", "9/9"
-            ]
+            seen.join(" "),
+            "0/11 1/11 2/11 3/11 3/9 4/9 5/9 6/9 7/9 8/9 9/9"
         );
     }
 
@@ -895,36 +864,31 @@ mod tests {
         let r = TasksRepo::new(&["proj"]);
         r.seed("proj", "todo", "N001-x.md", "");
         r.refuse_pushes();
-        let t = Tasks::new(r.root());
+        let t = r.tasks();
         let batch = vec![
-            t.create("proj", false, "N", "one", "", None),
+            create(&t, "N", "one"),
             t.reprioritize("proj", "1", "N"),
-            t.create("proj", false, "N", "!!", "", None),
-            t.create("proj", false, "N", "two", "", None),
+            create(&t, "N", "!!"),
+            create(&t, "N", "two"),
         ];
         let (results, seen) = publish(&t, batch);
-        let refused = results[0].clone().unwrap_err();
-        assert!(refused.contains("pre-receive hook declined"), "{refused}");
-        assert_eq!(refused.lines().last(), Some(UNPUSHED));
+        let declined = results[0].clone().unwrap_err();
+        assert!(declined.contains("pre-receive hook declined"), "{declined}");
+        assert_eq!(declined.lines().last(), Some(UNPUSHED));
         assert_eq!(
             results,
-            vec![
-                Err(refused.clone()),
+            [
+                Err(declined.clone()),
                 Ok("proj/N001-x.md already at priority N\n".into()),
-                Err("error: title has no alphanumeric characters to slug".into()),
-                Err(refused),
+                refused("title has no alphanumeric characters to slug"),
+                Err(declined),
             ]
         );
         // The commits wait for the next push.
         assert_eq!(r.subjects(2), ["Add: two", "Add: one"]);
         assert!(!r.pushed());
         // The no-op gives back its add and commit; the refused create never counts.
-        assert_eq!(
-            seen,
-            [
-                "0/9", "1/9", "2/9", "3/9", "3/7", "4/7", "5/7", "6/7", "7/7"
-            ]
-        );
+        assert_eq!(seen.join(" "), "0/9 1/9 2/9 3/9 3/7 4/7 5/7 6/7 7/7");
     }
 
     #[test]
@@ -1007,49 +971,47 @@ mod tests {
     #[test]
     fn an_unreachable_origin_still_counts_to_the_total() {
         let r = TasksRepo::new(&["proj"]);
-        let gone = r.root().join("gone.git");
-        crate::testutil::git(
-            &r.root(),
-            &["remote", "set-url", "origin", &gone.to_string_lossy()],
-        );
-        let t = Tasks::new(r.root());
-        let (results, seen) = publish(&t, vec![t.create("proj", false, "N", "one", "", None)]);
+        git(&r.root(), &["remote", "set-url", "origin", "gone.git"]);
+        let t = r.tasks();
+        let (results, seen) = publish(&t, vec![create(&t, "N", "one")]);
         assert!(results[0].is_err(), "{results:?}");
         assert_eq!(r.subjects(1), ["Add: one"]);
         // The failed first pull counts; the push after the failed final pull
         // is given back.
-        assert_eq!(seen, ["0/5", "1/5", "2/5", "3/5", "4/5", "4/4"]);
+        assert_eq!(seen.join(" "), "0/5 1/5 2/5 3/5 4/5 4/4");
     }
 
     #[test]
     fn a_failed_check_runs_no_git() {
         let r = TasksRepo::new(&["proj"]);
-        let head = r.subjects(1);
-        let t = Tasks::new(r.root());
+        let head = r.subject();
+        let t = r.tasks();
         let batch = vec![
-            t.create("proj", false, "1", "one", "", None),
+            create(&t, "1", "one"),
             t.create("nope", false, "N", "one", "", None),
             t.move_task("proj", "N001-x", "active"),
             t.claim("nope", "N001-x"),
         ];
         let (results, seen) = publish(&t, batch);
+        let root = r.root();
         assert_eq!(
             results,
-            vec![
-                Err("error: priority must be a single letter A-Z".into()),
-                Err(format!(
-                    "error: no project 'nope' under {} (has: proj); pass --project NAME, or --new-project to start it",
-                    r.root().display()
+            [
+                refused("priority must be a single letter A-Z"),
+                refused(&format!(
+                    "no project 'nope' under {} (has: proj); \
+                     pass --project NAME, or --new-project to start it",
+                    root.display()
                 )),
-                Err("error: active/ is a claim, made by taskania claim".into()),
-                Err(format!(
-                    "error: tasks dir not found: {}",
-                    r.root().join("nope").display()
+                refused("active/ is a claim, made by taskania claim"),
+                refused(&format!(
+                    "tasks dir not found: {}",
+                    root.join("nope").display()
                 )),
             ]
         );
         assert!(seen.is_empty(), "{seen:?}");
-        assert_eq!(r.subjects(1), head);
+        assert_eq!(r.subject(), head);
     }
 
     #[test]
@@ -1057,39 +1019,46 @@ mod tests {
         let r = TasksRepo::new(&["proj"]);
         r.seed("proj", "todo", "N001-x.md", "");
         r.count_pushes();
-        let t = Tasks::new(r.root());
+        let t = r.tasks();
         let (results, seen) = publish(&t, vec![t.reprioritize("proj", "1", "n")]);
-        assert_eq!(
-            results,
-            vec![Ok("proj/N001-x.md already at priority N\n".into())]
-        );
-        assert_eq!(seen, ["0/5", "1/5", "1/3", "1/1"]);
-        assert_eq!(r.subjects(1), ["seed N001-x.md"]);
+        let unchanged = "proj/N001-x.md already at priority N\n";
+        assert_eq!(results, [Ok(unchanged.into())]);
+        assert_eq!(seen.join(" "), "0/5 1/5 1/3 1/1");
+        assert_eq!(r.subject(), "seed N001-x.md");
         assert_eq!(r.pushes(), 0);
     }
 
     #[test]
     fn a_title_slugs_to_lowercase_words_joined_by_hyphens() {
-        assert_eq!(slugify("Fix the thing"), "fix-the-thing");
-        assert_eq!(slugify("Fix: the (API)!!"), "fix-the-api");
-        assert_eq!(slugify("  --a__b--  "), "a-b");
-        assert_eq!(slugify("über 99%"), "ber-99");
-        assert_eq!(slugify("!!!"), "");
+        let cases = [
+            ("Fix the thing", "fix-the-thing"),
+            ("Fix: the (API)!!", "fix-the-api"),
+            ("  --a__b--  ", "a-b"),
+            ("über 99%", "ber-99"),
+            ("!!!", ""),
+        ];
+        check(cases, |title| slugify(title));
     }
 
     #[test]
     fn a_task_is_named_with_or_without_md() {
-        assert_eq!(task_filename("N042-x"), "N042-x.md");
-        assert_eq!(task_filename("N042-x.md"), "N042-x.md");
+        for arg in ["N042-x", "N042-x.md"] {
+            assert_eq!(task_filename(arg), "N042-x.md");
+        }
         assert_eq!(slug("N042-some-slug.md"), "some-slug");
         assert_eq!(slug("notes.md"), "notes");
     }
 
     #[test]
     fn a_bare_id_is_up_to_three_digits() {
-        assert_eq!(bare_id("42").as_deref(), Some("042"));
-        assert_eq!(bare_id("007").as_deref(), Some("007"));
-        assert_eq!(bare_id("1234"), None);
-        assert_eq!(bare_id("N042"), None);
+        let cases = [
+            ("42", Some("042")),
+            ("007", Some("007")),
+            ("1234", None),
+            ("N042", None),
+        ];
+        check(cases.map(|(arg, id)| (arg, id.map(String::from))), |arg| {
+            bare_id(arg)
+        });
     }
 }

@@ -114,40 +114,27 @@ fn mapped(conf: &Path, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::TempDir;
+    use crate::testutil::{TempDir, check, checkout};
     use std::os::unix::fs::symlink;
 
-    fn git_init(dir: &Path) {
-        fs::create_dir_all(dir).unwrap();
-        let ok = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(dir)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
-    }
-
-    fn conf(tmp: &TempDir, text: &str) -> PathBuf {
-        let p = tmp.path().join("projects.conf");
-        fs::write(&p, text).unwrap();
-        p
+    /// Resolve `cwd` with a projects conf that does not exist.
+    fn unmapped(cwd: &Path) -> Result<String, String> {
+        resolve(cwd, &cwd.join("absent.conf"))
     }
 
     #[test]
     fn a_checkout_is_named_by_its_directory_lowercased() {
         let tmp = TempDir::new();
-        let repo = tmp.path().join("MyRepo");
-        git_init(&repo);
+        let repo = checkout(tmp.path().join("MyRepo"));
         fs::create_dir_all(repo.join("src/deep")).unwrap();
-        let none = tmp.path().join("absent.conf");
-        assert_eq!(resolve(&repo, &none), Ok("myrepo".into()));
-        assert_eq!(resolve(&repo.join("src/deep"), &none), Ok("myrepo".into()));
+        for cwd in ["", "src/deep"] {
+            assert_eq!(unmapped(&repo.join(cwd)), Ok("myrepo".into()), "{cwd}");
+        }
     }
 
     #[test]
     fn lab_suffixes_are_stripped() {
-        for (name, want) in [
+        let cases = [
             ("dotfiles-hlab-054-taskania-two-modes", "dotfiles"),
             ("dotfiles-dlab-tmp3", "dotfiles"),
             ("dotfiles-clab-012-x", "dotfiles"),
@@ -156,67 +143,65 @@ mod tests {
             ("dotfiles-dwt", "dotfiles"),
             ("dotfiles-cwt2-x", "dotfiles"),
             ("my-repo", "my-repo"),
-        ] {
-            assert_eq!(strip_lab_suffix(name), want, "{name}");
-        }
+        ];
+        check(cases, |name| strip_lab_suffix(name));
     }
 
     #[test]
     fn the_projects_conf_maps_a_stripped_name() {
         let tmp = TempDir::new();
-        let repo = tmp.path().join("Widget-hlab-007-thing");
-        git_init(&repo);
-        let c = conf(
-            &tmp,
-            "# comment\n#Widget = commented\nWidgetx = wrong\nWidget = gadget\nWidget = later\n",
-        );
-        assert_eq!(resolve(&repo, &c), Ok("gadget".into()));
-        let c = conf(&tmp, "Widget=gadget\n");
-        assert_eq!(resolve(&repo, &c), Ok("gadget".into()));
-        let c = conf(&tmp, "other = x\n");
-        assert_eq!(resolve(&repo, &c), Ok("widget".into()));
+        let repo = checkout(tmp.path().join("Widget-hlab-007-thing"));
+        let conf = tmp.path().join("projects.conf");
+        let first_exact = "# comment\n#Widget = commented\nWidgetx = wrong\n\
+                           Widget = gadget\nWidget = later\n";
+        let cases = [
+            (first_exact, "gadget"),
+            ("Widget=gadget\n", "gadget"),
+            ("other = x\n", "widget"),
+        ];
+        check(cases, |text| {
+            fs::write(&conf, text).unwrap();
+            resolve(&repo, &conf).unwrap()
+        });
     }
 
     #[test]
     fn an_override_file_wins_and_walks_up() {
         let tmp = TempDir::new();
-        let repo = tmp.path().join("repo");
-        git_init(&repo);
+        let repo = checkout(tmp.path().join("repo"));
         fs::create_dir_all(repo.join("a/b")).unwrap();
-        let none = tmp.path().join("absent.conf");
-        fs::write(repo.join(OVERRIDE_FILE), "# c\nfirst\nproject = named\n").unwrap();
-        assert_eq!(resolve(&repo.join("a/b"), &none), Ok("named".into()));
-        fs::write(repo.join(OVERRIDE_FILE), "\n# c\n  bare  \nmore\n").unwrap();
-        assert_eq!(resolve(&repo.join("a"), &none), Ok("bare".into()));
-        fs::write(repo.join("a/").join(OVERRIDE_FILE), "# nothing\n\n").unwrap();
-        assert_eq!(
-            resolve(&repo.join("a/b"), &none),
-            Ok("repo".into()),
-            "a file naming nothing falls through to the checkout, not to the next file up"
-        );
+        // Each case leaves its file for the next.
+        let cases = [
+            (("", "# c\nfirst\nproject = named\n"), "named"),
+            (("", "\n# c\n  bare  \nmore\n"), "bare"),
+            // Naming nothing, it falls through to the checkout, not to the
+            // next file up.
+            (("a", "# nothing\n\n"), "repo"),
+        ];
+        check(cases, |(dir, text)| {
+            fs::write(repo.join(dir).join(OVERRIDE_FILE), text).unwrap();
+            unmapped(&repo.join("a/b")).unwrap()
+        });
     }
 
     #[test]
     fn an_override_needs_no_git() {
         let tmp = TempDir::new();
-        let dir = tmp.path().join("plain");
-        fs::create_dir_all(&dir).unwrap();
-        let none = tmp.path().join("absent.conf");
-        assert_eq!(resolve(&dir, &none), Err("error: not in a git repo".into()));
-        fs::write(dir.join(OVERRIDE_FILE), "project = widget\n").unwrap();
-        assert_eq!(resolve(&dir, &none), Ok("widget".into()));
+        assert_eq!(unmapped(tmp.path()), Err("error: not in a git repo".into()));
+        fs::write(tmp.path().join(OVERRIDE_FILE), "project = widget\n").unwrap();
+        assert_eq!(unmapped(tmp.path()), Ok("widget".into()));
     }
 
     #[test]
     fn a_symlinked_checkout_keeps_its_own_name() {
         let tmp = TempDir::new();
-        let repo = tmp.path().join("real");
-        git_init(&repo);
+        let repo = checkout(tmp.path().join("real"));
         fs::create_dir_all(repo.join("sub")).unwrap();
         let link = tmp.path().join("linked-hwt3");
         symlink(&repo, &link).unwrap();
-        let c = conf(&tmp, "linked = via-link\nreal = via-real\n");
-        assert_eq!(resolve(&link.join("sub"), &c), Ok("via-link".into()));
-        assert_eq!(resolve(&repo, &c), Ok("via-real".into()));
+        let conf = tmp.path().join("projects.conf");
+        fs::write(&conf, "linked = via-link\nreal = via-real\n").unwrap();
+        assert_eq!(resolve(&link.join("sub"), &conf), Ok("via-link".into()));
+        assert_eq!(resolve(&repo, &conf), Ok("via-real".into()));
     }
 }

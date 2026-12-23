@@ -310,40 +310,38 @@ fn files(project_dir: &Path, status: Status, window: Option<Duration>) -> Vec<Fi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::TempDir;
-    use std::fs::File as FsFile;
+    use crate::testutil::{TempDir, put_aged};
 
-    fn put(root: &Path, status: &str, name: &str, body: &str, days_ago: u64) {
-        let dir = root.join(status);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(name), body).unwrap();
-        let t = SystemTime::now() - Duration::from_secs(days_ago * 86_400);
-        FsFile::options()
-            .write(true)
-            .open(dir.join(name))
-            .unwrap()
-            .set_modified(t)
-            .unwrap();
+    // The sections of `proj`'s open queue.
+    const ABOVE: &str = "ACTIVE (1)\n  H001 being-done\nPLANNED (1)\n  N007 refactor-api\n";
+    const STALE: &str = "STALE (1)\n  H002 paused\n";
+    const TODO: &str = "TODO (2)\n  H003 fix-sensor-bug\n  U012 update-readme";
+
+    fn put(tmp: &TempDir, status: &str, file: &str, body: &str, days_ago: u64) {
+        put_aged(tmp.path(), "", status, file, body, days_ago);
     }
 
-    /// A task in every open status, done and canceled ones of different ages.
+    /// A task in every open status but planning, done and canceled ones of
+    /// different ages.
     fn proj() -> TempDir {
         let tmp = TempDir::new();
-        let p = tmp.path();
-        put(p, "todo", "H003-fix-sensor-bug.md", "# Sensor\n", 0);
-        put(p, "todo", "U012-update-readme.md", "# Readme\n", 0);
-        put(p, "planned", "N007-refactor-api.md", "# Api\n", 0);
-        put(
-            p,
-            "active",
-            "H001-being-done.md",
-            "# Being\n\nWorker: hlab-9\n",
-            0,
-        );
-        put(p, "stale", "H002-paused.md", "# Paused\n", 0);
-        put(p, "done", "N020-recent-done.md", "# Shipped\n", 2);
-        put(p, "done", "N021-old-done.md", "# Old\n", 30);
-        put(p, "canceled", "N022-recent-cancel.md", "# Dropped\n", 1);
+        for (status, file, body, days_ago) in [
+            ("todo", "H003-fix-sensor-bug.md", "", 0),
+            ("todo", "U012-update-readme.md", "", 0),
+            ("planned", "N007-refactor-api.md", "", 0),
+            (
+                "active",
+                "H001-being-done.md",
+                "# Being\n\nWorker: hlab-9\n",
+                0,
+            ),
+            ("stale", "H002-paused.md", "", 0),
+            ("done", "N020-recent-done.md", "", 2),
+            ("done", "N021-old-done.md", "", 30),
+            ("canceled", "N022-recent-cancel.md", "", 1),
+        ] {
+            put(&tmp, status, file, body, days_ago);
+        }
         tmp
     }
 
@@ -357,56 +355,55 @@ mod tests {
         }
     }
 
-    fn text(dir: &Path, spec: &Spec) -> String {
-        rows(dir, spec)
-            .unwrap()
-            .iter()
-            .map(|r| r.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
+    /// The last `days` of done and canceled below `statuses`.
+    fn recent(days: u32, statuses: &[Status]) -> Spec {
+        Spec {
+            recent: Some(days),
+            ..spec(statuses)
+        }
+    }
+
+    fn text(tmp: &TempDir, spec: &Spec) -> String {
+        let rows = rows(tmp.path(), spec).unwrap();
+        let texts: Vec<&str> = rows.iter().map(|r| &*r.text).collect();
+        texts.join("\n")
     }
 
     #[test]
     fn the_default_view_is_the_open_queue_stale_above_todo() {
         let t = proj();
-        assert_eq!(
-            text(t.path(), &spec(&Spec::open(true))),
-            "ACTIVE (1)\n  H001 being-done\nPLANNED (1)\n  N007 refactor-api\n\
-             STALE (1)\n  H002 paused\nTODO (2)\n  H003 fix-sensor-bug\n  U012 update-readme"
-        );
-        assert_eq!(
-            text(t.path(), &spec(&Spec::open(false))),
-            "ACTIVE (1)\n  H001 being-done\nPLANNED (1)\n  N007 refactor-api\n\
-             TODO (2)\n  H003 fix-sensor-bug\n  U012 update-readme"
-        );
+        let open = |stale| text(&t, &spec(&Spec::open(stale)));
+        assert_eq!(open(true), [ABOVE, STALE, TODO].concat());
+        assert_eq!(open(false), [ABOVE, TODO].concat());
     }
 
     #[test]
     fn a_row_names_its_task_and_nothing_else_does() {
-        let t = proj();
-        let rows = rows(t.path(), &spec(&[Status::Todo])).unwrap();
-        assert_eq!(rows[0].task, None);
-        let task = rows[1].task.as_ref().unwrap();
+        let rows = rows(proj().path(), &spec(&[Status::Todo])).unwrap();
+        let tasks = rows.iter().map(|r| r.task.as_ref());
+        let named: Vec<_> = tasks.map(|t| t.map(|t| (t.status, t.filename()))).collect();
+        let todo = |file: &str| Some((Status::Todo, file.to_string()));
         assert_eq!(
-            (task.status, task.filename()),
-            (Status::Todo, "H003-fix-sensor-bug.md".to_string())
+            named,
+            [
+                None,
+                todo("H003-fix-sensor-bug.md"),
+                todo("U012-update-readme.md")
+            ]
         );
     }
 
     #[test]
     fn ids_are_bare_filenames_by_priority_without_headers() {
-        let t = proj();
         let ids = Spec {
             ids: true,
-            recent: Some(7),
-            ..spec(&[Status::Todo, Status::Planned])
+            ..recent(7, &[Status::Todo, Status::Planned])
         };
         assert_eq!(
-            text(t.path(), &ids),
+            text(&proj(), &ids),
             "H003-fix-sensor-bug\nU012-update-readme\nN007-refactor-api"
         );
-        let empty = TempDir::new();
-        assert_eq!(rows(empty.path(), &ids).unwrap(), vec![]);
+        assert_eq!(rows(TempDir::new().path(), &ids), Ok(vec![]));
     }
 
     #[test]
@@ -416,25 +413,20 @@ mod tests {
             dates: true,
             ..spec(&[Status::Active])
         };
-        let mtime = fs::metadata(t.path().join("active/H001-being-done.md"))
-            .and_then(|m| m.modified())
-            .unwrap();
-        let day = Date::of(mtime).dd_mm();
-        assert_eq!(
-            text(t.path(), &dated),
-            format!("ACTIVE (1)\n  H001 being-done ({day})")
-        );
+        let file = fs::metadata(t.path().join("active/H001-being-done.md")).unwrap();
+        let day = Date::of(file.modified().unwrap()).dd_mm();
+        let want = format!("ACTIVE (1)\n  H001 being-done ({day})");
+        assert_eq!(text(&t, &dated), want);
     }
 
     #[test]
     fn verbose_prints_the_file_indented_under_its_row() {
-        let t = proj();
         let verbose = Spec {
             verbose: true,
             ..spec(&[Status::Active])
         };
         assert_eq!(
-            text(t.path(), &verbose),
+            text(&proj(), &verbose),
             "ACTIVE (1)\n  H001 being-done\n\n    # Being\n    \n    Worker: hlab-9\n"
         );
     }
@@ -442,53 +434,30 @@ mod tests {
     #[test]
     fn recent_appends_done_then_canceled_within_the_window() {
         let t = proj();
-        let recent = Spec {
-            recent: Some(7),
-            ..spec(&Spec::open(true))
-        };
-        let got = text(t.path(), &recent);
-        assert!(
-            got.ends_with(
-                "  U012 update-readme\n\nDONE (1)\n  N020 recent-done\nCANCELED (1)\n  N022 recent-cancel"
-            ),
-            "{got}"
-        );
-        let wide = Spec {
-            recent: Some(100),
-            ..spec(&[Status::Todo])
-        };
-        assert!(text(t.path(), &wide).contains("DONE (2)\n  N020 recent-done\n  N021 old-done"));
-    }
+        let done = "DONE (1)\n  N020 recent-done";
+        let both_done = "DONE (2)\n  N020 recent-done\n  N021 old-done";
+        let canceled = "CANCELED (1)\n  N022 recent-cancel";
+        for (days, done) in [(7, done), (100, both_done)] {
+            let want = format!("{ABOVE}{STALE}{TODO}\n\n{done}\n{canceled}");
+            assert_eq!(text(&t, &recent(days, &Spec::open(true))), want);
+        }
 
-    #[test]
-    fn recent_skips_an_empty_window_and_a_status_already_listed() {
-        let t = proj();
-        put(t.path(), "canceled", "N023-old-cancel.md", "", 40);
+        // Neither an empty window nor a status already listed adds a section.
         fs::remove_file(t.path().join("canceled/N022-recent-cancel.md")).unwrap();
-        let recent = Spec {
-            recent: Some(7),
-            ..spec(&[Status::Todo])
-        };
-        assert!(!text(t.path(), &recent).contains("CANCELED"));
-        let all = Spec {
-            recent: Some(7),
-            ..spec(&[Status::Done])
-        };
-        assert_eq!(
-            text(t.path(), &all),
-            "DONE (2)\n  N020 recent-done\n  N021 old-done",
-            "one unwindowed section, no tail"
-        );
+        put(&t, "canceled", "N023-old-cancel.md", "", 40);
+        let tail = text(&t, &recent(7, &[Status::Todo]));
+        assert_eq!(tail, format!("{TODO}\n\n{done}"));
+        assert_eq!(text(&t, &recent(7, &[Status::Done])), both_done);
     }
 
     #[test]
     fn done_sorts_by_letter_then_newest_first() {
         let t = TempDir::new();
-        put(t.path(), "done", "A010-alpha.md", "", 10);
-        put(t.path(), "done", "H061-newer.md", "", 1);
-        put(t.path(), "done", "H060-older.md", "", 5);
+        put(&t, "done", "A010-alpha.md", "", 10);
+        put(&t, "done", "H061-newer.md", "", 1);
+        put(&t, "done", "H060-older.md", "", 5);
         assert_eq!(
-            text(t.path(), &spec(&[Status::Done])),
+            text(&t, &spec(&[Status::Done])),
             "DONE (3)\n  A010 alpha\n  H061 newer\n  H060 older"
         );
     }
@@ -497,22 +466,19 @@ mod tests {
     fn nothing_to_show_is_none_and_a_missing_project_an_error() {
         let t = TempDir::new();
         fs::create_dir_all(t.path().join("todo")).unwrap();
-        assert_eq!(text(t.path(), &spec(&Spec::open(true))), "(none)");
+        assert_eq!(text(&t, &spec(&Spec::open(true))), "(none)");
         let gone = t.path().join("nope");
-        assert_eq!(
-            rows(&gone, &spec(&[Status::Todo])),
-            Err(format!("error: tasks dir not found: {}", gone.display()))
-        );
+        let error = format!("error: tasks dir not found: {}", gone.display());
+        assert_eq!(rows(&gone, &spec(&[Status::Todo])), Err(error));
     }
 
     #[test]
     fn other_files_list_as_text() {
         let t = TempDir::new();
-        put(t.path(), "todo", "notes.md", "", 0);
-        put(t.path(), "todo", "N001-a.txt", "", 0);
+        put(&t, "todo", "notes.md", "", 0);
+        put(&t, "todo", "N001-a.txt", "", 0);
         let rows = rows(t.path(), &spec(&[Status::Todo])).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!((rows[1].text.as_str(), &rows[1].task), ("  notes", &None));
+        assert_eq!(rows[1..], [Row::text("  notes")]);
     }
 
     #[test]

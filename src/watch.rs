@@ -42,25 +42,25 @@ fn stamp(path: &Path) -> Option<Stamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::TempDir;
+    use crate::testutil::{TempDir, put};
 
     #[test]
     fn a_change_to_any_task_file_changes_the_signature() {
         let tmp = TempDir::new();
-        let proj = tmp.path().join("proj");
-        fs::create_dir_all(proj.join("todo")).unwrap();
-        fs::create_dir_all(proj.join("done")).unwrap();
-        fs::write(proj.join("todo/N001-a.md"), "x").unwrap();
-        fs::write(proj.join("todo/notes.txt"), "x").unwrap();
-        let dirs = vec![proj.clone()];
+        let root = tmp.path();
+        put(root, "proj", "todo", "N001-a.md", "x");
+        put(root, "proj", "todo", "notes.txt", "x");
+        let proj = root.join("proj");
+        let dirs = [proj.clone()];
         let before = signature(&dirs);
         assert_eq!(before.len(), 1);
 
+        fs::create_dir(proj.join("done")).unwrap();
         fs::rename(proj.join("todo/N001-a.md"), proj.join("done/N001-a.md")).unwrap();
         let moved = signature(&dirs);
         assert_ne!(moved, before);
 
-        fs::write(proj.join("done/N001-a.md"), "xy").unwrap();
+        put(root, "proj", "done", "N001-a.md", "xy");
         assert_ne!(signature(&dirs), moved);
         assert_eq!(signature(&dirs), signature(&dirs));
     }
@@ -68,11 +68,10 @@ mod tests {
     #[test]
     fn a_file_outside_the_watched_projects_does_not() {
         let tmp = TempDir::new();
-        fs::create_dir_all(tmp.path().join("proj/todo")).unwrap();
-        fs::create_dir_all(tmp.path().join("other/todo")).unwrap();
-        let dirs = vec![tmp.path().join("proj")];
+        put(tmp.path(), "proj", "todo", "N001-a.md", "x");
+        let dirs = [tmp.path().join("proj")];
         let before = signature(&dirs);
-        fs::write(tmp.path().join("other/todo/N001-a.md"), "x").unwrap();
+        put(tmp.path(), "other", "todo", "N001-a.md", "x");
         assert_eq!(signature(&dirs), before);
     }
 }

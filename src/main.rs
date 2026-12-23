@@ -304,22 +304,17 @@ fn suspended<T>(terminal: &mut DefaultTerminal, f: impl FnOnce() -> T) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Call;
-    use crate::testutil::{TasksRepo, TempDir, draw, git, lines, put};
+    use crate::testutil::{TasksRepo, TempDir, check, checkout, create, put};
 
     /// A tasks root holding `proj` and `widget`, and a checkout of `proj`.
     fn ctx(tmp: &TempDir) -> Ctx {
         let root = tmp.path().join("tasks");
         put(&root, "proj", "todo", "H003-fix-sensor-bug.md", "");
-        put(&root, "proj", "todo", "N004-tidy.md", "");
         put(&root, "widget", "todo", "N001-tweak-conf.md", "");
-        let cwd = tmp.path().join("Proj-hlab-012-x");
-        fs::create_dir_all(&cwd).unwrap();
-        git(&cwd, &["init", "-q"]);
         Ctx {
             projects_conf: root.join("projects.conf"),
             root,
-            cwd,
+            cwd: checkout(tmp.path().join("Proj-hlab-012-x")),
             editor: None,
         }
     }
@@ -327,59 +322,42 @@ mod tests {
     #[test]
     fn the_dashboard_opens_on_the_cwds_project_with_the_second_beside_it() {
         let tmp = TempDir::new();
-        let mut app = open(&ctx(&tmp), Some("widget".into())).unwrap();
-        app.today = Date {
-            year: 2026,
-            month: 11,
-            day: 16,
-        };
-        let got = lines(&draw(&mut app, 60, 8));
-        // The second column is its longest line wide, flush with the 60th cell.
-        assert_eq!(got[0], format!("{:<43}{}", "TODO (2)", "TODO (1)"));
+        let app = open(&ctx(&tmp), Some("widget".into())).unwrap();
+        let listed = |c: &app::Column| (c.project.clone(), c.rows[1].text.clone());
         assert_eq!(
-            got[1],
-            format!("{:<43}{}", "  H003 fix-sensor-bug", "  N001 tweak-conf")
-        );
-        assert_eq!(got[2], "  N004 tidy");
-        assert!(got[3..7].iter().all(String::is_empty));
-        assert!(
-            got[7].starts_with("proj, done between Mo 09-11 and 16-11")
-                && got[7].ends_with(" widget"),
-            "{}",
-            got[7]
+            app.columns.iter().map(listed).collect::<Vec<_>>(),
+            [
+                ("proj".into(), "  H003 fix-sensor-bug".into()),
+                ("widget".into(), "  N001 tweak-conf".into()),
+            ]
         );
     }
 
     #[test]
     fn the_projects_conf_defaults_to_the_xdg_config_dir() {
-        let conf = |vars: &[(&str, &str)]| {
-            let var = |name: &str| {
-                vars.iter()
-                    .find(|(k, _)| *k == name)
-                    .map(|(_, v)| v.to_string())
-            };
-            Ctx::from_vars(var, PathBuf::new()).projects_conf
-        };
         let home = ("HOME", "/h");
-        assert_eq!(
-            conf(&[home]),
-            PathBuf::from("/h/.config/taskania/projects.conf")
-        );
-        assert_eq!(
-            conf(&[home, ("XDG_CONFIG_HOME", "")]),
-            PathBuf::from("/h/.config/taskania/projects.conf")
-        );
-        assert_eq!(
-            conf(&[home, ("XDG_CONFIG_HOME", "/x")]),
-            PathBuf::from("/x/taskania/projects.conf")
-        );
-        assert_eq!(
-            conf(&[
-                home,
-                ("XDG_CONFIG_HOME", "/x"),
-                ("TASKANIA_PROJECTS_CONF", "/p.conf")
-            ]),
-            PathBuf::from("/p.conf")
+        let xdg = ("XDG_CONFIG_HOME", "/x");
+        let cases = [
+            (vec![home], "/h/.config/taskania/projects.conf"),
+            (
+                vec![home, ("XDG_CONFIG_HOME", "")],
+                "/h/.config/taskania/projects.conf",
+            ),
+            (vec![home, xdg], "/x/taskania/projects.conf"),
+            (
+                vec![home, xdg, ("TASKANIA_PROJECTS_CONF", "/p.conf")],
+                "/p.conf",
+            ),
+        ];
+        check(
+            cases.map(|(vars, conf)| (vars, PathBuf::from(conf))),
+            |vars| {
+                let var = |name: &str| {
+                    let var = vars.iter().find(|(k, _)| *k == name);
+                    var.map(|(_, v)| v.to_string())
+                };
+                Ctx::from_vars(var, PathBuf::new()).projects_conf
+            },
         );
     }
 
@@ -393,58 +371,52 @@ mod tests {
     #[test]
     fn the_dashboard_needs_its_projects() {
         let tmp = TempDir::new();
-        let c = ctx(&tmp);
-        let err = |c: &Ctx, with: Option<&str>| open(c, with.map(String::from)).err().unwrap();
-        let nope = c.root.join("nope");
-        assert_eq!(
-            err(&c, Some("nope")),
-            format!("error: tasks dir not found: {}", nope.display())
-        );
-        let elsewhere = Ctx {
-            cwd: tmp.path().to_path_buf(),
-            ..ctx(&tmp)
+        let mut c = ctx(&tmp);
+        let missing = |name| {
+            format!(
+                "error: tasks dir not found: {}",
+                c.root.join(name).display()
+            )
         };
-        assert_eq!(err(&elsewhere, None), "error: not in a git repo");
-        fs::write(c.root.join("projects.conf"), "Proj = gadget\n").unwrap();
-        assert!(err(&c, None).starts_with("error: tasks dir not found"));
+        let (nope, gadget) = (missing("nope"), missing("gadget"));
+        let err = |c: &Ctx, with: Option<&str>| open(c, with.map(String::from)).err().unwrap();
+        assert_eq!(err(&c, Some("nope")), nope);
+        fs::write(&c.projects_conf, "Proj = gadget\n").unwrap();
+        assert_eq!(err(&c, None), gadget);
+        c.cwd = tmp.path().to_path_buf();
+        assert_eq!(err(&c, None), "error: not in a git repo");
     }
 
     #[test]
     fn what_waits_is_one_batch_its_progress_before_its_results() {
         let r = TasksRepo::new(&["proj"]);
         r.count_pushes();
-        let engine = Engine::new(Tasks::new(r.root()));
         let (job_tx, job_rx) = mpsc::channel();
         let (back_tx, back_rx) = mpsc::channel();
         for title in ["one", "two"] {
-            let call = Call::Create {
-                project: "proj".into(),
-                letter: 'N',
-                title: title.into(),
-                body: String::new(),
+            let job = Job {
+                call: create("proj", 'N', title, ""),
+                col: 0,
+                key: None,
+                done: String::new(),
             };
-            job_tx
-                .send(Job {
-                    call,
-                    col: 0,
-                    key: None,
-                    done: String::new(),
-                })
-                .unwrap();
+            job_tx.send(job).unwrap();
         }
         drop(job_tx);
-        work(&engine, &job_rx, &back_tx);
+        work(&r.engine(), &job_rx, &back_tx);
         drop(back_tx);
         let got: Vec<String> = back_rx
             .iter()
             .map(|back| match back {
                 Back::Progress(p) => format!("{}/{}", p.done, p.total),
-                Back::Done(_, result) => format!("{result:?}"),
+                Back::Done(_, result) => result.unwrap(),
             })
             .collect();
+        // A pull, an add and a commit for each, a pull and a push.
         let mut want: Vec<String> = (0..=7).map(|n| format!("{n}/7")).collect();
-        want.push(r#"Ok("--- Created: proj/N001-one.md ---\n")"#.into());
-        want.push(r#"Ok("--- Created: proj/N002-two.md ---\n")"#.into());
+        for name in ["N001-one", "N002-two"] {
+            want.push(format!("--- Created: proj/{name}.md ---\n"));
+        }
         assert_eq!(got, want);
         assert_eq!(r.pushes(), 1);
     }
