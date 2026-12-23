@@ -5,8 +5,9 @@ use std::io;
 
 use crate::Ctx;
 use crate::args::{Body, ListArgs, Verb};
+use crate::engine::{self, Engine};
 use crate::listing::{self, Spec, Status};
-use crate::tasks::{Origin, Tasks};
+use crate::tasks::{self, Origin, Tasks};
 
 pub fn run(ctx: &Ctx, project: Option<String>, verb: Verb) -> Result<String, String> {
     let tasks = ctx.tasks();
@@ -22,6 +23,7 @@ pub fn run(ctx: &Ctx, project: Option<String>, verb: Verb) -> Result<String, Str
     let change = match verb {
         Verb::List(a) => return list(&tasks, &project()?, &a),
         Verb::NextId => return tasks.next_id(&project()?),
+        Verb::Edit(task) => return edit(ctx, &tasks, &project()?, &task),
         Verb::Project => return Ok(format!("{}\n", ctx.cwd_project()?)),
         Verb::Claim(file) => tasks.claim(&project()?, &file),
         Verb::Planned(file) => tasks.planned(&project()?, &file),
@@ -50,6 +52,25 @@ pub fn run(ctx: &Ctx, project: Option<String>, verb: Verb) -> Result<String, Str
         Verb::Commit(message) => tasks.commit(&message),
     };
     tasks.publish_one(change)
+}
+
+/// Run the editor on a task, then publish the edit, as the dashboard does.
+fn edit(ctx: &Ctx, tasks: &Tasks, project: &str, task: &str) -> Result<String, String> {
+    let error = |e: String| format!("error: {e}");
+    let path = tasks.file(project, task)?;
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    let editor = ctx.editor.as_deref();
+    let editor = editor.ok_or_else(|| error(engine::NO_EDITOR.into()))?;
+    let before = fs::read(&path).ok();
+    let status = Engine::new(tasks.clone()).edit(editor, &path);
+    if tasks::edited(&path, before.as_deref()).map_err(error)? {
+        tasks.publish_one(tasks.commit(&tasks::edit_message(&path)))?;
+        return Ok(format!("--- Edited: {project}/{file} ---\n"));
+    }
+    match engine::editor_failure(editor, status) {
+        Some(e) => Err(error(e)),
+        None => Ok(format!("{project}/{file} unchanged\n")),
+    }
 }
 
 fn read_body(ctx: &Ctx, body: Body) -> Result<String, String> {

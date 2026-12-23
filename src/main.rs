@@ -40,11 +40,13 @@ use tasks::{Progress, Tasks};
 const POLL: Duration = Duration::from_secs(2);
 
 /// Where Taskania looks: the tasks root, the cwd a project is resolved from,
-/// and the conf mapping checkout names to projects.
+/// and the conf mapping checkout names to projects. Then the editor it opens
+/// tasks in, when one is set.
 pub struct Ctx {
     pub root: PathBuf,
     pub cwd: PathBuf,
     pub projects_conf: PathBuf,
+    pub editor: Option<String>,
 }
 
 impl Ctx {
@@ -54,7 +56,8 @@ impl Ctx {
 
     /// An empty variable counts as unset.
     fn from_vars(var: impl Fn(&str) -> Option<String>, cwd: PathBuf) -> Ctx {
-        let var = |name| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let text = |name| var(name).filter(|v| !v.is_empty());
+        let var = |name| text(name).map(PathBuf::from);
         let home = || var("HOME").unwrap_or_default();
         let root = var("TASKS_ROOT").unwrap_or_else(|| home().join("repos/tasks"));
         let projects_conf = var("TASKANIA_PROJECTS_CONF").unwrap_or_else(|| {
@@ -66,6 +69,7 @@ impl Ctx {
             root,
             cwd,
             projects_conf,
+            editor: text("VISUAL").or_else(|| text("EDITOR")),
         }
     }
 
@@ -147,14 +151,13 @@ fn open(ctx: &Ctx, with: Option<String>) -> Result<App, String> {
     if let Some(w) = &second {
         tasks.project_dir(w)?;
     }
-    let editor = env_nonempty("VISUAL").or_else(|| env_nonempty("EDITOR"));
     let mut app = App::new(
         Config {
             primary,
             second,
             tasks_root: ctx.root.clone(),
             opts: ListOpts::default(),
-            editor,
+            editor: ctx.editor.clone(),
         },
         Instant::now(),
     );
@@ -317,6 +320,7 @@ mod tests {
             projects_conf: root.join("projects.conf"),
             root,
             cwd,
+            editor: None,
         }
     }
 

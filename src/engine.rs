@@ -1,5 +1,5 @@
 //! What the dashboard does outside its own state: the changes, made off the UI
-//! thread, and the editor.
+//! thread, and the editor, which the `edit` verb runs too.
 
 use std::ffi::OsString;
 use std::io;
@@ -8,6 +8,17 @@ use std::process::{Command, ExitStatus};
 
 use crate::listing::Status;
 use crate::tasks::{Progress, Tasks};
+
+pub const NO_EDITOR: &str = "no editor: set $VISUAL or $EDITOR, e.g. export EDITOR=micro";
+
+/// Why an editor run failed, None when it did not.
+pub fn editor_failure(editor: &str, status: io::Result<ExitStatus>) -> Option<String> {
+    match status {
+        Ok(s) if s.success() => None,
+        Ok(s) => Some(format!("{editor} exited with {s}")),
+        Err(e) => Some(format!("cannot run {editor}: {e}")),
+    }
+}
 
 /// A change, as one verb makes it.
 #[derive(Clone, Debug, PartialEq, Eq)]

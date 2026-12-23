@@ -29,6 +29,7 @@ taskania done [--force] FILE      active -> done; --force from any status
 taskania move FILE STATUS         by hand: into todo, planned, done or canceled; into stale only from active
 taskania reprioritize FILE|ID LETTER
 taskania rename FILE|ID TITLE      set an open task's filename slug
+taskania edit FILE|ID             open a task in $VISUAL or $EDITOR, then commit and push the edit
 taskania create [--new-project] [-p LETTER] [-b|--body TEXT | -F|--body-file FILE] [--from [PROJECT/]ID] TITLE...
 taskania next-id
 taskania commit MESSAGE           commit and push everything changed in the tasks repo

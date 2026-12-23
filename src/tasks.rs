@@ -434,6 +434,13 @@ impl Tasks {
         Ok(format!("{}\n", next_id(&dir)))
     }
 
+    /// A task's file, in any status. `task` is its filename or bare id.
+    pub fn file(&self, project: &str, task: &str) -> Result<PathBuf, String> {
+        let dir = self.project_dir(project)?;
+        let (status, name) = resolve_task(&dir, task, &Status::ALL, "any status")?;
+        Ok(dir.join(status.dir()).join(name))
+    }
+
     /// Commit whatever changed under the root.
     pub fn commit(&self, message: &str) -> Change {
         if !self.root.is_dir() {
@@ -560,6 +567,38 @@ impl<'a> Counter<'a> {
     }
 }
 
+/// Whether a task file closed in the editor has an edit to commit, `before`
+/// being its content when opened. A task that moved while open is an error: the
+/// editor may have written it back to its old status, and a commit would keep
+/// both copies.
+pub fn edited(path: &Path, before: Option<&[u8]>) -> Result<bool, String> {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    if !path.is_file() {
+        return Err(format!("{name} moved while open: edit not committed"));
+    }
+    let project_dir = path.ancestors().nth(2).unwrap_or(path);
+    let file = path.file_name().unwrap_or_default();
+    let holders: Vec<String> = Status::ALL
+        .iter()
+        .map(|s| s.dir())
+        .filter(|d| project_dir.join(d).join(file).is_file())
+        .map(|d| format!("{d}/"))
+        .collect();
+    if holders.len() > 1 {
+        return Err(format!(
+            "{name} is now in {}: edit not committed",
+            holders.join(" and ")
+        ));
+    }
+    Ok(fs::read(path).ok().as_deref() != before)
+}
+
+/// The commit message for an edit of the task file at `path`.
+pub fn edit_message(path: &Path) -> String {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    format!("Edit: {}", slug(&file))
+}
+
 /// Move `file` from one status to another, making the target's directory.
 fn relocate(dir: &Path, file: &str, from: Status, to: Status) -> std::io::Result<PathBuf> {
     let dst_dir = dir.join(to.dir());
@@ -614,6 +653,22 @@ fn bare_id(arg: &str) -> Option<String> {
 }
 
 fn resolve_open_task(dir: &Path, task: &str) -> Result<(Status, String), String> {
+    resolve_task(
+        dir,
+        task,
+        &[Todo, Planning, Planned, Active, Stale],
+        "todo/, planning/, planned/, active/, or stale/",
+    )
+}
+
+/// The one task under `statuses` with the filename or bare id `task`. `nowhere`
+/// names those statuses when there is none.
+fn resolve_task(
+    dir: &Path,
+    task: &str,
+    statuses: &[Status],
+    nowhere: &str,
+) -> Result<(Status, String), String> {
     let arg = Path::new(task)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -624,7 +679,7 @@ fn resolve_open_task(dir: &Path, task: &str) -> Result<(Status, String), String>
         None => name == file,
     };
     let mut matches = Vec::new();
-    for status in [Todo, Planning, Planned, Active, Stale] {
+    for &status in statuses {
         let mut names: Vec<String> = fs::read_dir(dir.join(status.dir()))
             .into_iter()
             .flatten()
@@ -638,9 +693,7 @@ fn resolve_open_task(dir: &Path, task: &str) -> Result<(Status, String), String>
     }
     let (status, name) = match &matches[..] {
         [] => {
-            return Err(format!(
-                "error: {task} not found in todo/, planning/, planned/, active/, or stale/"
-            ));
+            return Err(format!("error: {task} not found in {nowhere}"));
         }
         [one] => one.clone(),
         _ => {

@@ -102,6 +102,8 @@ impl Sandbox {
             .env("TASKS_ROOT", self.tasks())
             .env("TASKANIA_PROJECTS_CONF", self.root.join("projects.conf"))
             .env("PWD", cwd)
+            .env_remove("VISUAL")
+            .env_remove("EDITOR")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
@@ -202,7 +204,7 @@ fn age(path: &Path, days: u64) {
         .unwrap();
 }
 
-const VERBS: [&str; 12] = [
+const VERBS: [&str; 13] = [
     "list",
     "claim",
     "planned",
@@ -211,6 +213,7 @@ const VERBS: [&str; 12] = [
     "move",
     "reprioritize",
     "rename",
+    "edit",
     "create",
     "next-id",
     "commit",
@@ -1393,6 +1396,115 @@ fn next_id_is_one_past_the_highest_in_any_status() {
     s.seed("todo", "notes.md", "");
     assert_eq!(s.ok(&["next-id"]), "042\n");
     assert_eq!(s.ok(&["next-id", "--project", "proj"]), "001\n");
+}
+
+// --- edit ---------------------------------------------------------------------
+
+/// Run `edit` in `widget` with `editor` as $VISUAL: stdout, or stderr when it
+/// failed.
+fn edit(s: &Sandbox, editor: &str, task: &str) -> Result<String, String> {
+    let out = s
+        .command(&s.root.join("widget"), &["edit", task])
+        .env("VISUAL", editor)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    if out.status.success() {
+        Ok(text(&out.stdout))
+    } else {
+        Err(text(&out.stderr).trim_end().to_string())
+    }
+}
+
+/// An editor that appends a line.
+const APPEND: &str = "sh -c 'echo edited >> \"$1\"' sh";
+
+#[test]
+fn edit_commits_what_the_editor_changed_in_any_status() {
+    let s = Sandbox::new();
+    s.seed("active", "N007-api.md", "# Api\n");
+    s.seed("done", "N008-old.md", "# Old\n");
+    assert_eq!(
+        edit(&s, APPEND, "7"),
+        Ok("--- Edited: widget/N007-api.md ---\n".into())
+    );
+    assert_eq!(s.body("active", "N007-api.md"), "# Api\nedited\n");
+    assert_eq!(s.subject(), "Edit: api");
+    assert!(s.pushed());
+
+    assert_eq!(
+        edit(&s, APPEND, "N008-old"),
+        Ok("--- Edited: widget/N008-old.md ---\n".into())
+    );
+    assert_eq!(s.subject(), "Edit: old");
+    assert!(s.pushed());
+}
+
+#[test]
+fn an_edit_that_changes_nothing_commits_nothing() {
+    let s = Sandbox::new();
+    s.seed("active", "N007-api.md", "# Api\n");
+    let before = s.head();
+    assert_eq!(
+        edit(&s, "true", "007"),
+        Ok("widget/N007-api.md unchanged\n".into())
+    );
+    assert_eq!(s.head(), before);
+}
+
+#[test]
+fn edit_falls_back_to_editor_and_needs_one() {
+    let s = Sandbox::new();
+    s.seed("active", "N007-api.md", "");
+    let out = s
+        .command(&s.root.join("widget"), &["edit", "7"])
+        .env("VISUAL", "")
+        .env("EDITOR", APPEND)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(s.body("active", "N007-api.md"), "edited\n");
+
+    let err = s.refused(&["edit", "7"]);
+    assert!(err.starts_with("error: no editor: set $VISUAL"), "{err}");
+}
+
+#[test]
+fn edit_refuses_a_missing_or_ambiguous_task_before_the_editor_runs() {
+    let s = Sandbox::new();
+    s.seed("todo", "N001-a.md", "");
+    s.seed("done", "H001-b.md", "");
+    let before = s.head();
+    let ran = s.root.join("ran");
+    let editor = format!("touch '{}'; true", ran.display());
+    assert_eq!(
+        edit(&s, &editor, "9"),
+        Err("error: 9 not found in any status".into())
+    );
+    assert_eq!(
+        edit(&s, &editor, "1"),
+        Err("error: 1 matches 2 tasks: N001-a.md H001-b.md".into())
+    );
+    assert!(!ran.exists());
+    assert_eq!(s.head(), before);
+}
+
+#[test]
+fn edit_commits_nothing_when_the_task_moved_or_the_editor_failed() {
+    let s = Sandbox::new();
+    s.seed("active", "N007-api.md", "# Api\n");
+    let before = s.head();
+    assert_eq!(
+        edit(&s, "false", "7"),
+        Err("error: false exited with exit status: 1".into())
+    );
+    let done = s.tasks().join("widget/done");
+    let mv = format!("sh -c 'mv \"$1\" \"{}\"' sh", done.display());
+    assert_eq!(
+        edit(&s, &mv, "7"),
+        Err("error: N007-api moved while open: edit not committed".into())
+    );
+    assert_eq!(s.head(), before);
 }
 
 // --- commit -------------------------------------------------------------------

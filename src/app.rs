@@ -12,9 +12,9 @@ use ratatui::buffer::CellWidth;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::clock::Date;
-use crate::engine::Call;
+use crate::engine::{self, Call};
 use crate::listing::{self, Row, Spec, Status, Task, TaskKey};
-use crate::tasks::{Progress, slugify};
+use crate::tasks::{self, Progress, slugify};
 
 /// How long the cursor outlives the last key.
 pub const CURSOR_TIMEOUT: Duration = Duration::from_secs(60);
@@ -352,7 +352,6 @@ pub struct Edit {
     pub path: PathBuf,
     pub col: usize,
     pub name: String,
-    pub slug: String,
     /// The content before the editor ran; None when it could not be read.
     pub before: Option<Vec<u8>>,
 }
@@ -684,12 +683,9 @@ impl App {
         let Some((col, task)) = self.cursor_task() else {
             return vec![];
         };
-        let (name, slug, path) = (task.name(), task.slug.clone(), self.task_path(col, task));
+        let (name, path) = (task.name(), self.task_path(col, task));
         let Some(editor) = self.editor.clone() else {
-            self.error(
-                "no editor: set $VISUAL or $EDITOR, e.g. export EDITOR=micro",
-                now,
-            );
+            self.error(engine::NO_EDITOR, now);
             return vec![];
         };
         let before = fs::read(&path).ok();
@@ -698,7 +694,6 @@ impl App {
             path,
             col,
             name,
-            slug,
             before,
         })]
     }
@@ -1015,54 +1010,25 @@ impl App {
         status: io::Result<ExitStatus>,
         now: Instant,
     ) -> Vec<Effect> {
-        let Some(name) = edit
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-        else {
-            return vec![];
-        };
-        let project_dir = self.tasks_root.join(&self.columns[edit.col].project);
-        let holders: Vec<&str> = Status::ALL
-            .iter()
-            .map(|s| s.dir())
-            .filter(|d| project_dir.join(d).join(&name).is_file())
-            .collect();
-        if !edit.path.is_file() {
-            self.error(
-                format!("{} moved while open: edit not committed", edit.name),
-                now,
-            );
-            return vec![];
-        }
-        if holders.len() > 1 {
-            let dirs = holders
-                .iter()
-                .map(|d| format!("{d}/"))
-                .collect::<Vec<_>>()
-                .join(" and ");
-            self.error(
-                format!("{} is now in {dirs}: edit not committed", edit.name),
-                now,
-            );
-            return vec![];
-        }
-        if fs::read(&edit.path).ok() != edit.before {
-            let call = Call::Commit {
-                message: format!("Edit: {}", edit.slug),
-            };
-            let done = format!("committed edit of {}", edit.name);
-            return self.queue(Job {
-                call,
-                col: edit.col,
-                key: None,
-                done,
-            });
-        }
-        match status {
-            Ok(s) if s.success() => {}
-            Ok(s) => self.error(format!("{} exited with {s}", edit.editor), now),
-            Err(e) => self.error(format!("cannot run {}: {e}", edit.editor), now),
+        match tasks::edited(&edit.path, edit.before.as_deref()) {
+            Err(e) => self.error(e, now),
+            Ok(true) => {
+                let call = Call::Commit {
+                    message: tasks::edit_message(&edit.path),
+                };
+                let done = format!("committed edit of {}", edit.name);
+                return self.queue(Job {
+                    call,
+                    col: edit.col,
+                    key: None,
+                    done,
+                });
+            }
+            Ok(false) => {
+                if let Some(e) = engine::editor_failure(&edit.editor, status) {
+                    self.error(e, now);
+                }
+            }
         }
         vec![]
     }

@@ -14,6 +14,7 @@ Verbs:
   move           move a task by hand
   reprioritize   change a task's priority letter
   rename         change a task's slug
+  edit           open a task in $VISUAL or $EDITOR, then commit it
   create         add a task to the cwd's project's todo/, with or without a body
   next-id        print a project's next free task id
   commit         commit and push everything changed in the tasks repo
@@ -41,7 +42,7 @@ struct Spec {
     project: bool,
 }
 
-const SPECS: [Spec; 12] = [
+const SPECS: [Spec; 13] = [
     Spec {
         name: "list",
         project: true,
@@ -109,6 +110,15 @@ Usage: taskania rename [--project NAME] FILE|ID TITLE
 ID is the task's number alone, e.g. 42. Quote a multi-word title.",
     },
     Spec {
+        name: "edit",
+        project: true,
+        help: "\
+Open a task, in any status, in $VISUAL or $EDITOR; once that exits, commit and push a changed file.
+Usage: taskania edit [--project NAME] FILE|ID
+ID is the task's number alone, e.g. 42.
+A task that moved to another status while open is not committed.",
+    },
+    Spec {
         name: "create",
         project: true,
         help: "\
@@ -173,6 +183,7 @@ pub enum Verb {
     Move { file: String, to: String },
     Reprioritize { task: String, letter: String },
     Rename { task: String, title: String },
+    Edit(String),
     Create {
         letter: String,
         title: String,
@@ -316,6 +327,7 @@ fn parse_verb(spec: &Spec, args: &[String]) -> Result<Parsed, String> {
             task: need("FILE or ID")?,
             title: need("TITLE")?,
         },
+        "edit" => Verb::Edit(need("FILE or ID")?),
         "create" => {
             let title: Vec<String> = pos.by_ref().collect();
             Verb::Create {
