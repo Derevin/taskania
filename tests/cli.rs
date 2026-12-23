@@ -7,9 +7,10 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 const BIN: &str = env!("CARGO_BIN_EXE_taskania");
 
@@ -111,6 +112,23 @@ impl Sandbox {
         cmd
     }
 
+    /// Start a run in `widget` without waiting for it.
+    fn start(&self, args: &[&str]) -> Child {
+        self.command(&self.root.join("widget"), args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Hold the tasks repo's lock, as a verb mid-publish does, until dropped.
+    fn hold_lock(&self) -> fs::File {
+        let lock = fs::File::create(self.tasks().join(".git/taskania.lock")).unwrap();
+        lock.lock().unwrap();
+        lock
+    }
+
     /// Run, expecting success; returns stdout.
     fn ok(&self, args: &[&str]) -> String {
         let out = self.run(args);
@@ -188,6 +206,19 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// The output of a started run, killed should it hang.
+fn finish(mut child: Child) -> Output {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("hung: {:?}", child.wait_with_output());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
 }
 
 fn text(b: &[u8]) -> String {
@@ -1569,5 +1600,111 @@ fn from_finds_an_origin_that_arrives_with_the_pull() {
         s.body("todo", "N006-found.md"),
         "# found\n\nDiscovered-from: 005\n"
     );
+    assert!(s.pushed());
+}
+
+// --- several processes in one checkout ----------------------------------------
+
+#[test]
+fn verbs_started_together_all_land() {
+    let s = Sandbox::new();
+    let names: Vec<String> = (1..=8).map(|n| format!("N00{n}-t{n}")).collect();
+    for name in &names {
+        s.seed("todo", &format!("{name}.md"), &format!("# {name}\n"));
+    }
+    let runs: Vec<Child> = names.iter().map(|n| s.start(&["claim", n])).collect();
+    for (name, run) in names.iter().zip(runs) {
+        let out = finish(run);
+        assert!(out.status.success(), "{name}: {}", text(&out.stderr));
+        assert_eq!(
+            text(&out.stdout),
+            format!("--- Claimed: widget/{name}.md ---\n\n# {name}\n")
+        );
+    }
+    let log = git(&s.tasks(), &["log", "-8", "--format=%s"]);
+    let mut subjects: Vec<&str> = log.lines().collect();
+    subjects.sort();
+    let expected: Vec<String> = (1..=8).map(|n| format!("Claim: t{n}")).collect();
+    assert_eq!(subjects, expected);
+    assert!(s.pushed());
+    assert_eq!(git(&s.tasks(), &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn all_but_a_refused_change_wait_for_a_verb_mid_publish() {
+    let s = Sandbox::new();
+    s.seed("todo", "N001-x.md", "");
+    let head = s.head();
+    let lock = s.hold_lock();
+    let mut runs = [&["claim", "N001-x"][..], &["next-id"]].map(|args| s.start(args));
+    thread::sleep(Duration::from_millis(700));
+    for run in &mut runs {
+        assert!(run.try_wait().unwrap().is_none(), "did not wait");
+    }
+    assert!(s.at("todo", "N001-x.md"));
+    assert_eq!(s.head(), head);
+    let refused = finish(s.start(&["create", "-p", "1", "one"]));
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(
+        text(&refused.stderr),
+        "error: priority must be a single letter A-Z\n"
+    );
+
+    drop(lock);
+    let [claim, next_id] = runs.map(finish);
+    assert_eq!(text(&claim.stdout), "--- Claimed: widget/N001-x.md ---\n\n");
+    assert_eq!(text(&next_id.stdout), "002\n");
+    assert_eq!(text(&next_id.stderr), "");
+    assert!(s.pushed());
+}
+
+#[test]
+fn an_unusable_lock_fails_before_anything_moves() {
+    let s = Sandbox::new();
+    s.seed("todo", "N001-x.md", "");
+    fs::create_dir(s.tasks().join(".git/taskania.lock")).unwrap();
+    for args in [&["claim", "N001-x"][..], &["next-id"]] {
+        let err = s.refused(args);
+        assert!(err.starts_with("error: cannot lock "), "{err}");
+        assert!(s.at("todo", "N001-x.md"));
+    }
+}
+
+#[test]
+fn a_rebase_opened_by_hand_is_left_alone() {
+    rebase_by_hand("--merge", "rebase-merge");
+    rebase_by_hand("--apply", "rebase-apply");
+}
+
+fn rebase_by_hand(backend: &str, state_dir: &str) {
+    let s = Sandbox::new();
+    s.seed("todo", "N001-x.md", "base\n");
+    let tasks = s.tasks();
+    let file = tasks.join("widget/todo/N001-x.md");
+    git(&tasks, &["checkout", "-qb", "side"]);
+    fs::write(&file, "side\n").unwrap();
+    git(&tasks, &["commit", "-qam", "side"]);
+    git(&tasks, &["checkout", "-q", "main"]);
+    fs::write(&file, "main\n").unwrap();
+    git(&tasks, &["commit", "-qam", "main"]);
+    let rebase = Command::new("git")
+        .args(["rebase", backend, "side"])
+        .current_dir(&tasks)
+        .output()
+        .unwrap();
+    assert!(!rebase.status.success(), "the rebase conflicts");
+    fs::write(&file, "resolved\n").unwrap();
+
+    for args in [&["claim", "N001-x"][..], &["next-id"]] {
+        let err = s.refused(args);
+        assert!(err.starts_with("error: a rebase is in progress"), "{err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "resolved\n");
+        assert!(tasks.join(".git").join(state_dir).is_dir());
+    }
+
+    git(&tasks, &["add", "-A"]);
+    git(&tasks, &["-c", "core.editor=true", "rebase", "--continue"]);
+    s.ok(&["claim", "N001-x"]);
+    assert_eq!(s.body("planning", "N001-x.md"), "resolved\n");
     assert!(s.pushed());
 }

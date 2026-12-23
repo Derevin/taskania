@@ -78,7 +78,9 @@ impl Tasks {
     /// then one pull and push, run only once something was committed. A change
     /// failing its check runs no git; one failing its apply or its commit fails
     /// alone. A failed final pull or push fails every change that committed,
-    /// whose commits wait for the next push. `report` hears the progress; one
+    /// whose commits wait for the next push. The repo is locked throughout, so
+    /// batches of several processes queue; when it cannot be, or is stuck in a
+    /// rebase, every change fails untouched. `report` hears the progress; one
     /// result per change, in order.
     pub fn publish(
         &self,
@@ -93,8 +95,15 @@ impl Tasks {
         // A pull, an add and a commit per change, a pull and a push.
         let counter = Counter::new(3 + 2 * checked, report);
         let ran = || counter.ran();
-        let git = Git::new(&self.root, &ran);
-        git.pull();
+        let git = match Git::lock(&self.root, &ran).and_then(|git| git.pull().map(|()| git)) {
+            Ok(git) => git,
+            Err(e) => {
+                return batch
+                    .into_iter()
+                    .map(|change| change.and(Err(e.clone())))
+                    .collect();
+            }
+        };
         let fates: Vec<Fate> = batch
             .into_iter()
             .map(|change| match change {
@@ -113,7 +122,15 @@ impl Tasks {
             })
             .collect();
         let committed = fates.iter().any(|f| matches!(f, Fate::Committed(_)));
-        let pushed = counter.spend(2, || if committed { git.push() } else { Ok(()) });
+        let pushed = counter
+            .spend(2, || if committed { git.push() } else { Ok(()) })
+            .map_err(|e| {
+                // Our line goes last: the dashboard's bar shows only that one.
+                format!(
+                    "{e}\nerror: committed, but not pushed; \
+                     the next taskania change retries the push"
+                )
+            });
         fates
             .into_iter()
             .map(|fate| match fate {
@@ -430,7 +447,8 @@ impl Tasks {
     /// The project's next free id, three digits.
     pub fn next_id(&self, project: &str) -> Result<String, String> {
         let dir = self.project_dir(project)?;
-        Git::new(&self.root, &|| {}).pull();
+        let git = Git::lock(&self.root, &|| {})?;
+        git.pull()?;
         Ok(format!("{}\n", next_id(&dir)))
     }
 
@@ -750,8 +768,11 @@ fn next_id(dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::TasksRepo;
+    use crate::testutil::{TasksRepo, write_script};
     use std::cell::RefCell;
+
+    const UNPUSHED: &str =
+        "error: committed, but not pushed; the next taskania change retries the push";
 
     /// Publish `batch`, returning its results and every `done/total` it
     /// reported.
@@ -884,6 +905,7 @@ mod tests {
         let (results, seen) = publish(&t, batch);
         let refused = results[0].clone().unwrap_err();
         assert!(refused.contains("pre-receive hook declined"), "{refused}");
+        assert_eq!(refused.lines().last(), Some(UNPUSHED));
         assert_eq!(
             results,
             vec![
@@ -903,6 +925,83 @@ mod tests {
                 "0/9", "1/9", "2/9", "3/9", "3/7", "4/7", "5/7", "6/7", "7/7"
             ]
         );
+    }
+
+    #[test]
+    fn a_conflicting_pull_leaves_the_commit_on_the_branch() {
+        let r = TasksRepo::new(&["proj"]);
+        r.seed("proj", "todo", "N001-x.md", "base\n");
+        r.push_elsewhere("proj/todo/N001-x.md", "theirs\n");
+        fs::write(r.root().join("proj/todo/N001-x.md"), "ours\n").unwrap();
+        let git = |args: &[&str]| crate::testutil::git(&r.root(), args);
+        let on_branch = || {
+            assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+            assert_eq!(git(&["status", "--porcelain"]), "");
+            assert!(!r.root().join(".git/rebase-merge").exists());
+        };
+        let t = Tasks::new(r.root());
+
+        let (results, _) = publish(&t, vec![t.commit("Edit: x")]);
+        let conflict = results[0].clone().unwrap_err();
+        assert!(conflict.contains("could not apply"), "{conflict}");
+        assert_eq!(conflict.lines().last(), Some(UNPUSHED));
+        assert_eq!(r.subjects(1), ["Edit: x"]);
+        on_branch();
+
+        // The pull before this change conflicts too.
+        let (results, _) = publish(&t, vec![t.create("proj", false, "N", "one", "", None)]);
+        let conflict = results[0].clone().unwrap_err();
+        assert_eq!(conflict.lines().last(), Some(UNPUSHED));
+        assert_eq!(r.subjects(2), ["Add: one", "Edit: x"]);
+        on_branch();
+
+        assert_eq!(t.next_id("proj"), Ok("003\n".into()));
+        on_branch();
+    }
+
+    #[test]
+    fn a_rebase_the_first_pull_cannot_undo_fails_every_change_untouched() {
+        let r = TasksRepo::new(&["proj"]);
+        r.push_elsewhere("proj/todo/N001-x.md", "theirs\n");
+        let git = |args: &[&str]| crate::testutil::git(&r.root(), args);
+        git(&["commit", "-q", "--allow-empty", "-m", "ours"]);
+        // The pull dies on an empty state directory, which `--abort` rejects.
+        write_script(
+            &r.root().join(".git/hooks/pre-rebase"),
+            "#!/bin/sh\nmkdir .git/rebase-merge\nexit 1\n",
+        );
+        let t = Tasks::new(r.root());
+        let stuck = |e: &String| e.starts_with("error: a rebase is in progress");
+
+        let (results, _) = publish(&t, vec![t.create("proj", false, "N", "one", "", None)]);
+        assert!(results[0].as_ref().is_err_and(stuck), "{results:?}");
+        assert!(!r.at("proj", "todo", "N001-one.md"));
+        assert_eq!(r.subject(), "ours");
+
+        fs::remove_dir(r.root().join(".git/rebase-merge")).unwrap();
+        assert!(t.next_id("proj").as_ref().is_err_and(stuck));
+    }
+
+    #[test]
+    fn a_linked_worktree_or_a_subdirectory_shares_the_repos_lock() {
+        let r = TasksRepo::new(&["proj"]);
+        let linked = r.root().with_file_name("linked");
+        let git = |dir: &Path, args: &[&str]| crate::testutil::git(dir, args);
+        git(
+            &r.root(),
+            &["worktree", "add", "-qb", "side", linked.to_str().unwrap()],
+        );
+        git(&linked, &["push", "-qu", "origin", "side"]);
+        for root in [linked, r.root().join("nested")] {
+            fs::create_dir_all(root.join("proj/todo")).unwrap();
+            let t = Tasks::new(root);
+            let (results, _) = publish(&t, vec![t.create("proj", false, "N", "one", "", None)]);
+            assert_eq!(
+                results,
+                vec![Ok("--- Created: proj/N001-one.md ---\n".into())]
+            );
+            fs::remove_file(r.root().join(".git/taskania.lock")).unwrap();
+        }
     }
 
     #[test]

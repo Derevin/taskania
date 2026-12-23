@@ -2,7 +2,7 @@
 
 Task tool for a markdown task queue kept in git. Its verbs list and change tasks. Its dashboard shows up to two projects live and lets you edit, create, move, reprioritize and rename tasks.
 
-Tasks are files under `$TASKS_ROOT` (default `~/repos/tasks`), a git repo with a remote: `<project>/<status>/<Letter><NNN>-<slug>.md`, where the status is one of `todo planning planned active stale done canceled`, the letter a priority and `NNN` the task's id. Every change pulls the repo first, then commits and pushes it. Taskania needs `git` and nothing else.
+Tasks are files under `$TASKS_ROOT` (default `~/repos/tasks`), a git repo with a remote: `<project>/<status>/<Letter><NNN>-<slug>.md`, where the status is one of `todo planning planned active stale done canceled`, the letter a priority and `NNN` the task's id. Every change pulls the repo first, then commits and pushes it. Changes from several processes queue on a lock file in the repo's git dir. Taskania needs `git` and nothing else.
 
 ## Status
 

@@ -127,6 +127,23 @@ impl TasksRepo {
         git(&self.root(), &["push", "-q"]);
     }
 
+    /// Push `body` as `file`, a path under the root, from another clone.
+    pub fn push_elsewhere(&self, file: &str, body: &str) {
+        let other = self.tmp.path().join("other");
+        git(
+            self.tmp.path(),
+            &["clone", "-q", "-b", "main", "origin.git", "other"],
+        );
+        git(&other, &["config", "user.email", "o@o"]);
+        git(&other, &["config", "user.name", "O"]);
+        let path = other.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+        git(&other, &["add", "-A"]);
+        git(&other, &["commit", "-qm", "elsewhere"]);
+        git(&other, &["push", "-q"]);
+    }
+
     pub fn at(&self, project: &str, status: &str, file: &str) -> bool {
         self.root().join(project).join(status).join(file).is_file()
     }

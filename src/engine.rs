@@ -214,6 +214,27 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_push_returns_the_line_saying_what_landed() {
+        let r = TasksRepo::new(&["proj"]);
+        r.refuse_pushes();
+        let e = Engine::new(Tasks::new(r.root()));
+        let create = Call::Create {
+            project: "proj".into(),
+            letter: 'N',
+            title: "one".into(),
+            body: String::new(),
+        };
+        assert_eq!(
+            e.run([&create], &|_| {}),
+            vec![Err(
+                "error: committed, but not pushed; the next taskania change retries the push"
+                    .into()
+            )]
+        );
+        assert_eq!(r.subject(), "Add: one");
+    }
+
+    #[test]
     fn the_editor_is_a_shell_command_given_the_file() {
         let tmp = TempDir::new();
         let log = tmp.path().join("log");
